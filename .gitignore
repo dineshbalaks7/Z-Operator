@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.pytest_*/
+
+# Environment & Secrets
+.env
+*.pem
+*.key
+
+# Runtime Data
+data/
+*.db
+*.db-shm
+*.db-wal
+*.xlsx
+*.png
+
+# Frontend
+node_modules/
+frontend/dist/
+
+# IDE
+.vscode/
+.idea/

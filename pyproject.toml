@@ -1,0 +1,13 @@
+[project]
+name = "z-operator"
+version = "0.3.0"
+description = "Phase 3 — Business Productivity (Backend Only, Groq openai/gpt-oss-20b)"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+pythonpath = ["."]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+]

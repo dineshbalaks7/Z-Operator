@@ -1,0 +1,295 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light dark;
+
+  /* Motion tokens — Apple-inspired ease & springs */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+
+  /* Light Theme — Luminous Studio Silver + Restrained Cobalt Accent */
+  --bg-canvas: #f2f3f7;
+  --bg-ambient-1: rgba(208, 218, 232, 0.55);
+  --bg-ambient-2: rgba(226, 230, 238, 0.65);
+
+  --surface-glass-chrome: rgba(255, 255, 255, 0.72);
+  --surface-glass-panel: rgba(255, 255, 255, 0.62);
+  --surface-glass-popover: rgba(255, 255, 255, 0.88);
+  --surface-solid: #ffffff;
+  --surface-subtle: rgba(15, 23, 42, 0.04);
+  --surface-hover: rgba(15, 23, 42, 0.06);
+  --surface-active: rgba(15, 23, 42, 0.09);
+
+  --border-hairline: rgba(15, 23, 42, 0.08);
+  --border-strong: rgba(15, 23, 42, 0.14);
+  --specular-edge: rgba(255, 255, 255, 0.88);
+
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --text-inverted: #ffffff;
+
+  /* Single restrained accent */
+  --accent: #0b63ce;
+  --accent-hover: #0952ab;
+  --accent-btn: #0f766e;
+  --accent-btn-hover: #115e59;
+  --accent-btn-text: #ffffff;
+  --btn-secondary-bg: #f1f5f9;
+  --btn-secondary-hover: #e2e8f0;
+  --accent-soft: rgba(11, 99, 206, 0.1);
+  --accent-ring: rgba(15, 118, 110, 0.28);
+
+  /* Semantic status (restrained, accessible contrast) */
+  --status-success: #0d7a4a;
+  --status-success-soft: rgba(13, 122, 74, 0.1);
+  --status-warning: #a16207;
+  --status-warning-soft: rgba(161, 98, 7, 0.11);
+  --status-danger: #be123c;
+  --status-danger-soft: rgba(190, 18, 60, 0.1);
+
+  --shadow-glass: 0 10px 30px -10px rgba(15, 23, 42, 0.10), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --shadow-floating: 0 18px 48px -12px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.05);
+  --shadow-subtle: 0 1px 2px rgba(15, 23, 42, 0.05);
+
+  --scrollbar-thumb: rgba(15, 23, 42, 0.22);
+  --scrollbar-track: transparent;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --bg-canvas: #08090c;
+  --bg-ambient-1: rgba(34, 46, 66, 0.34);
+  --bg-ambient-2: rgba(24, 28, 36, 0.48);
+
+  --surface-glass-chrome: rgba(20, 22, 29, 0.68);
+  --surface-glass-panel: rgba(22, 24, 31, 0.62);
+  --surface-glass-popover: rgba(26, 29, 38, 0.90);
+  --surface-solid: #14161c;
+  --surface-subtle: rgba(255, 255, 255, 0.05);
+  --surface-hover: rgba(255, 255, 255, 0.08);
+  --surface-active: rgba(255, 255, 255, 0.12);
+
+  --border-hairline: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.15);
+  --specular-edge: rgba(255, 255, 255, 0.11);
+
+  --text-primary: #f1f5f9;
+  --text-secondary: #a8b3c4;
+  --text-muted: #7c8799;
+  --text-inverted: #0a0d12;
+
+  --accent: #5ba3ff;
+  --accent-hover: #74b2ff;
+  --accent-btn: #0d9488;
+  --accent-btn-hover: #14b8a6;
+  --accent-btn-text: #f0fdfa;
+  --btn-secondary-bg: #1e2430;
+  --btn-secondary-hover: #273040;
+  --accent-soft: rgba(91, 163, 255, 0.14);
+  --accent-ring: rgba(20, 184, 166, 0.34);
+
+  --status-success: #45c88a;
+  --status-success-soft: rgba(69, 200, 138, 0.14);
+  --status-warning: #eab308;
+  --status-warning-soft: rgba(234, 179, 8, 0.14);
+  --status-danger: #fb7185;
+  --status-danger-soft: rgba(251, 113, 133, 0.14);
+
+  --shadow-glass: 0 14px 40px -12px rgba(0, 0, 0, 0.62), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
+  --shadow-floating: 0 24px 64px -16px rgba(0, 0, 0, 0.72), 0 1px 0 rgba(255, 255, 255, 0.07) inset;
+  --shadow-subtle: 0 1px 2px rgba(0, 0, 0, 0.4);
+
+  --scrollbar-thumb: rgba(255, 255, 255, 0.22);
+  --scrollbar-track: transparent;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;
+  background-color: var(--bg-canvas);
+  background-image:
+    radial-gradient(ellipse 70% 55% at 12% 6%, var(--bg-ambient-1), transparent 70%),
+    radial-gradient(ellipse 60% 50% at 88% 92%, var(--bg-ambient-2), transparent 68%);
+  background-attachment: fixed;
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  transition: background-color 220ms var(--ease-out), color 220ms var(--ease-out);
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: thin;
+}
+
+.font-mono-code {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Liquid Glass Material Layers */
+.glass-chrome {
+  background: var(--surface-glass-chrome);
+  backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-glass), inset 0 1px 0 var(--specular-edge);
+}
+
+.glass-panel {
+  background: var(--surface-glass-panel);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-subtle), inset 0 1px 0 var(--specular-edge);
+}
+
+.glass-popover {
+  background: var(--surface-glass-popover);
+  backdrop-filter: blur(28px) saturate(190%);
+  -webkit-backdrop-filter: blur(28px) saturate(190%);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-floating), inset 0 1px 0 var(--specular-edge);
+}
+
+.surface-card {
+  background: var(--surface-solid);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-subtle);
+}
+
+/* Reduced transparency & high contrast support */
+@media (prefers-reduced-transparency: reduce) {
+  .glass-chrome,
+  .glass-panel,
+  .glass-popover {
+    background: var(--surface-solid);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+:root[data-transparency='reduced'] .glass-chrome,
+:root[data-transparency='reduced'] .glass-panel,
+:root[data-transparency='reduced'] .glass-popover {
+  background: var(--surface-solid);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --border-hairline: rgba(15, 23, 42, 0.28);
+    --border-strong: rgba(15, 23, 42, 0.45);
+  }
+  :root[data-theme='dark'] {
+    --border-hairline: rgba(255, 255, 255, 0.30);
+    --border-strong: rgba(255, 255, 255, 0.50);
+  }
+}
+
+/* Responsive button tactile feedback */
+.pressable {
+  transition: transform 140ms var(--ease-out), background-color 140ms ease, color 140ms ease, border-color 140ms ease, opacity 140ms ease;
+}
+
+.pressable:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .hover-lift:hover {
+    transform: translateY(-1px);
+  }
+}
+
+/* Focus visible ring for keyboard accessibility (skip double-ring on custom inputs) */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.cmd-input:focus-visible {
+  box-shadow: none;
+}
+
+/* Typography helpers */
+.heading-page {
+  font-size: 1.5rem;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.025em;
+  color: var(--text-primary);
+}
+
+.heading-section {
+  font-size: 0.9375rem;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+}
+
+.label-eyebrow {
+  font-size: 0.6875rem;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.055em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+/* Skeleton shimmer */
+@keyframes zop-shimmer {
+  0% { background-position: -200% 0; }
+  100% { background-position: 200% 0; }
+}
+
+.skeleton {
+  background: linear-gradient(
+    90deg,
+    var(--surface-subtle) 25%,
+    var(--surface-hover) 50%,
+    var(--surface-subtle) 75%
+  );
+  background-size: 200% 100%;
+  animation: zop-shimmer 1.4s ease-in-out infinite;
+  border-radius: 8px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pressable,
+  .hover-lift,
+  body {
+    transition-duration: 0.01ms !important;
+  }
+  .pressable:active:not(:disabled),
+  .hover-lift:hover {
+    transform: none !important;
+  }
+  .skeleton {
+    animation: none;
+  }
+}
