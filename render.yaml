@@ -39,8 +39,10 @@ services:
         sync: false
       - key: SARVAM_API_KEY
         sync: false
-      # Set EMAIL_TRANSPORT=smtp in Render when SMTP credentials are configured to send real email.
+      # Set EMAIL_TRANSPORT=brevo + BREVO_API_KEY on Render Free (SMTP ports 25/465/587 are blocked on Free).
       - key: EMAIL_TRANSPORT
+        sync: false
+      - key: BREVO_API_KEY
         sync: false
       - key: SMTP_HOST
         sync: false

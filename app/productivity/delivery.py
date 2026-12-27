@@ -1,5 +1,6 @@
 """Approved, content-bound SMTP and official WhatsApp delivery with durable deduplication."""
 from __future__ import annotations
+import base64
 import hashlib
 import mimetypes
 import re
@@ -187,6 +188,49 @@ def _send_via_smtp(settings, rec, attachment_path):
     return msg['Message-ID']
 
 
+def _send_via_brevo(settings, rec, attachment_path, client):
+    """Send transactional email via Brevo HTTPS API (port 443; works on Render Free)."""
+    if not settings.brevo_api_key:
+        raise PolicyViolationError("BREVO_API_KEY is not configured.")
+    validate_email_list([settings.smtp_from_address], label='sender')
+    url = urlparse(settings.brevo_api_url)
+    if url.scheme != 'https' or url.hostname != 'api.brevo.com':
+        raise PolicyViolationError("Brevo requires the official HTTPS api.brevo.com endpoint.")
+
+    body: dict = {
+        "sender": {"name": settings.brevo_sender_name or "Z-Operator", "email": settings.smtp_from_address},
+        "to": [{"email": addr} for addr in rec.recipients_json],
+        "subject": rec.subject or "Z-Operator Report",
+        "textContent": rec.body_preview,
+    }
+    if rec.cc_json:
+        body["cc"] = [{"email": addr} for addr in rec.cc_json]
+    if rec.bcc_json:
+        body["bcc"] = [{"email": addr} for addr in rec.bcc_json]
+    if attachment_path:
+        body["attachment"] = [
+            {
+                "name": attachment_path.name,
+                "content": base64.b64encode(attachment_path.read_bytes()).decode("ascii"),
+            }
+        ]
+    resp = client.post(
+        settings.brevo_api_url,
+        headers={
+            "api-key": settings.brevo_api_key,
+            "accept": "application/json",
+            "content-type": "application/json",
+        },
+        json=body,
+    )
+    resp.raise_for_status()
+    data = resp.json() if resp.content else {}
+    message_id = str(data.get("messageId") or "brevo-accepted")
+    recipients = list(dict.fromkeys(rec.recipients_json + rec.cc_json + rec.bcc_json))
+    rec.provider_responses_json = [dict(recipient=r, id=message_id, status='accepted') for r in recipients]
+    return message_id
+
+
 def _validate_whatsapp_configuration(settings, rec, attachment_path):
     url = urlparse(settings.whatsapp_api_url)
     if (url.scheme != 'https' or url.hostname != 'graph.facebook.com' or url.port not in {None, 443}
@@ -251,6 +295,10 @@ def execute_delivery(db, *, delivery_id, user_id, settings, mock_email_sender=No
         validate_email_list([settings.smtp_from_address], label='sender')
         if settings.smtp_username and not (settings.smtp_use_tls or settings.smtp_use_ssl):
             raise PolicyViolationError('SMTP credentials require encrypted TLS or SSL transport.')
+    if mode == 'brevo':
+        if not settings.brevo_api_key:
+            raise PolicyViolationError("BREVO_API_KEY is not configured.")
+        validate_email_list([settings.smtp_from_address], label='sender')
     if mode == 'official_api' and (not settings.whatsapp_access_token or not settings.whatsapp_phone_number_id):
         raise PolicyViolationError("Live WhatsApp unavailable: official credentials are missing.")
     if mode == 'official_api':
@@ -268,6 +316,12 @@ def execute_delivery(db, *, delivery_id, user_id, settings, mock_email_sender=No
                 response_id = sender(rec, path) if sender else 'mock-' + uuid.uuid4().hex
             elif mode == 'smtp':
                 response_id = _send_via_smtp(settings, rec, path)
+            elif mode == 'brevo':
+                if http_client is not None:
+                    response_id = _send_via_brevo(settings, rec, path, http_client)
+                else:
+                    with httpx.Client(timeout=20, follow_redirects=False) as client:
+                        response_id = _send_via_brevo(settings, rec, path, client)
             else:
                 if http_client is not None:
                     response_id = _send_whatsapp(settings, rec, path, http_client)
@@ -293,8 +347,8 @@ def execute_delivery(db, *, delivery_id, user_id, settings, mock_email_sender=No
             rec.status = 'unconfirmed' if rec.provider_responses_json or exc.response.status_code >= 500 else 'failed'
             rec.failure_reason = f'Official provider rejected request ({exc.response.status_code}); review per-recipient evidence.'
             break
-        except Exception:
-            rec.status, rec.failure_reason = 'unconfirmed', 'Transport response uncertain; automatic resend blocked.'
+        except Exception as exc:
+            rec.status, rec.failure_reason = 'unconfirmed', f'Transport response uncertain ({type(exc).__name__}); automatic resend blocked.'
             break
     db.commit()
     db.refresh(rec)

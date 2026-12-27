@@ -84,7 +84,7 @@ class Settings(BaseSettings):
     bulk_default_batch_size: int = Field(default=25, ge=1, le=500)
     bulk_max_concurrency: int = Field(default=2, ge=1, le=10)
 
-    # Phase 3 — Email Delivery (SMTP or mock)
+    # Phase 3 — Email Delivery (SMTP, Brevo HTTPS API, or mock)
     email_transport: str = "mock"
     smtp_host: str = ""
     smtp_port: int = 587
@@ -94,6 +94,9 @@ class Settings(BaseSettings):
     smtp_use_ssl: bool = False
     smtp_from_address: str = "noreply@z-operator.local"
     email_max_retries: int = Field(default=2, ge=0, le=5)
+    brevo_api_key: str = Field(default="", repr=False, exclude=True)
+    brevo_api_url: str = "https://api.brevo.com/v3/smtp/email"
+    brevo_sender_name: str = "Z-Operator"
 
     # Phase 3 — WhatsApp Delivery (official Business API or mock)
     whatsapp_transport: str = "mock"
@@ -110,7 +113,7 @@ class Settings(BaseSettings):
     @field_validator("email_transport", "whatsapp_transport")
     @classmethod
     def validate_transport(cls, value: str, info) -> str:
-        allowed = {"mock", "smtp"} if info.field_name == "email_transport" else {"mock", "official_api"}
+        allowed = {"mock", "smtp", "brevo"} if info.field_name == "email_transport" else {"mock", "official_api"}
         if value not in allowed:
             raise ValueError(f"Transport must be one of {sorted(allowed)}")
         return value

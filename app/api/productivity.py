@@ -627,6 +627,7 @@ def delivery_config_status(
         "email": {
             "transport": settings.email_transport,
             "smtp_configured": bool(settings.smtp_host),
+            "brevo_configured": bool(settings.brevo_api_key),
             "from_address": settings.smtp_from_address,
         },
         "whatsapp": {
