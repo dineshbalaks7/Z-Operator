@@ -241,3 +241,25 @@ def test_team_contacts_db_crud_and_telegram_auth(test_settings, db_session, tmp_
     assert [c["name"] for c in summary] == ["Founder", "Ops"]
     fallback_summary = _load_server_contacts(db_session, "other-user", [])
     assert [c["name"] for c in fallback_summary] == ["Founder", "Ops"]
+
+
+def test_notifications_upsert_compiles_for_postgresql():
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy.dialects import postgresql
+    from app.db.models import OperationClaimRecord
+    from app.productivity.notifications import _upsert_insert
+
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(seconds=300)
+    stmt = (
+        _upsert_insert("postgresql", OperationClaimRecord)
+        .values(key="k1", user_id="u1", operation="notification", entity_id="e1", created_at=now)
+        .on_conflict_do_update(
+            index_elements=["key"],
+            set_={"created_at": now},
+            where=OperationClaimRecord.created_at <= cutoff,
+        )
+    )
+    compiled = str(stmt.compile(dialect=postgresql.dialect()))
+    assert "ON CONFLICT (key) DO UPDATE SET" in compiled
+    assert "operation_claims.created_at <=" in compiled

@@ -2,9 +2,16 @@
 from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from sqlalchemy import inspect
-from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from app.core.security import canonical_hash
 from app.db.models import NotificationRecord, OperationClaimRecord
+
+
+def _upsert_insert(dialect_name: str, model):
+    if dialect_name == "postgresql":
+        return pg_insert(model)
+    return sqlite_insert(model)
 
 
 def _queue(db, *, user_id, category, title, message, severity='info', related_task_id=None,
@@ -14,11 +21,17 @@ def _queue(db, *, user_id, category, title, message, severity='info', related_ta
     now = datetime.now(timezone.utc)
     if dedup_window_seconds > 0:
         cutoff = now - timedelta(seconds=dedup_window_seconds)
-        statement = insert(OperationClaimRecord).values(key=key, user_id=user_id, operation='notification',
-                                                        entity_id=related_entity_id or '', created_at=now)
-        statement = statement.on_conflict_do_update(index_elements=['key'],
-            set_={'created_at': now}, where=OperationClaimRecord.created_at <= cutoff)
-        if db.connection().execute(statement).rowcount != 1:
+        conn = db.connection()
+        statement = _upsert_insert(conn.dialect.name, OperationClaimRecord).values(
+            key=key, user_id=user_id, operation='notification',
+            entity_id=related_entity_id or '', created_at=now,
+        )
+        statement = statement.on_conflict_do_update(
+            index_elements=['key'],
+            set_={'created_at': now},
+            where=OperationClaimRecord.created_at <= cutoff,
+        )
+        if conn.execute(statement).rowcount != 1:
             return None
     record = NotificationRecord(user_id=user_id, category=category, severity=severity,
         title=title[:200], message=message, dedup_key=key, related_task_id=related_task_id,
