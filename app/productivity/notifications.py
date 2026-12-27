@@ -30,8 +30,8 @@ def _queue(db, *, user_id, category, title, message, severity='info', related_ta
             index_elements=['key'],
             set_={'created_at': now},
             where=OperationClaimRecord.created_at <= cutoff,
-        )
-        if conn.execute(statement).rowcount != 1:
+        ).returning(OperationClaimRecord.key)
+        if conn.execute(statement).scalar_one_or_none() is None:
             return None
     record = NotificationRecord(user_id=user_id, category=category, severity=severity,
         title=title[:200], message=message, dedup_key=key, related_task_id=related_task_id,

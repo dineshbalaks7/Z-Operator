@@ -259,7 +259,9 @@ def test_notifications_upsert_compiles_for_postgresql():
             set_={"created_at": now},
             where=OperationClaimRecord.created_at <= cutoff,
         )
+        .returning(OperationClaimRecord.key)
     )
     compiled = str(stmt.compile(dialect=postgresql.dialect()))
     assert "ON CONFLICT (key) DO UPDATE SET" in compiled
     assert "operation_claims.created_at <=" in compiled
+    assert "RETURNING operation_claims.key" in compiled
