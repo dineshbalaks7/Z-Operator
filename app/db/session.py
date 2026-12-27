@@ -16,6 +16,8 @@ class Base(DeclarativeBase):
 def normalize_database_url(database_url: str) -> str:
     """Normalize hosted Postgres URLs to use the psycopg v3 SQLAlchemy driver."""
     url = database_url.strip()
+    if len(url) >= 2 and url[0] == url[-1] and url[0] in {'"', "'"}:
+        url = url[1:-1].strip()
     if url.startswith("postgres://"):
         return "postgresql+psycopg://" + url[len("postgres://") :]
     if url.startswith("postgresql://"):

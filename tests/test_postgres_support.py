@@ -34,6 +34,14 @@ def test_normalize_database_url_handles_hosted_postgres_schemes():
         normalize_database_url("postgresql+psycopg://user:pass@db.example/app")
         == "postgresql+psycopg://user:pass@db.example/app"
     )
+    assert (
+        normalize_database_url('"postgresql://user:pass@host.neon.tech/neondb?sslmode=require"')
+        == "postgresql+psycopg://user:pass@host.neon.tech/neondb?sslmode=require"
+    )
+    assert (
+        normalize_database_url("'postgres://user:pass@host.neon.tech/neondb'")
+        == "postgresql+psycopg://user:pass@host.neon.tech/neondb"
+    )
     assert normalize_database_url("sqlite:///./data/z_operator.db") == "sqlite:///./data/z_operator.db"
 
 
