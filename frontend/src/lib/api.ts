@@ -30,7 +30,7 @@ import type {
 } from '../types/api';
 
 const API_KEY_STORAGE = 'zop_api_key';
-const API_BASE = ((import.meta as any).env?.VITE_API_URL || '').replace(/\/$/, '');
+const API_BASE = ((import.meta as any).env?.VITE_API_URL || '').trim().replace(/\/+$/, '');
 const apiUrl = (path: string) => (path.startsWith('http') ? path : `${API_BASE}${path}`);
 
 export function getStoredApiKey(): string {
