@@ -7,6 +7,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
 from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_browser_manager, get_db, get_gateway
@@ -481,9 +482,15 @@ def preview_delivery(
     return DeliveryResponse.model_validate(rec)
 
 
+class DraftCopyRequest(BaseModel):
+    raw_title: str = "Z-CRM Report"
+    recipient_name: str = ""
+    record_count: int | None = None
+
+
 @router.post("/deliveries/draft-copy", tags=["Delivery & Audit (Phase 3)"])
 async def draft_delivery_copy_endpoint(
-    payload: dict[str, Any],
+    payload: DraftCopyRequest,
     user_id: str = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, str]:
@@ -493,9 +500,9 @@ async def draft_delivery_copy_endpoint(
     import httpx as _httpx
     from datetime import datetime as _dt
 
-    raw_title = str(payload.get("raw_title") or "Z-CRM Report").strip()
-    recipient_name = str(payload.get("recipient_name") or "").strip()
-    record_count = payload.get("record_count")
+    raw_title = str(payload.raw_title or "Z-CRM Report").strip()
+    recipient_name = str(payload.recipient_name or "").strip()
+    record_count = payload.record_count
 
     # Clean deterministic fallback
     cleaned = _re.sub(
@@ -535,8 +542,9 @@ async def draft_delivery_copy_endpoint(
                 headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
                 json={
                     "model": settings.llm_model,
+                    "reasoning_effort": "low",
                     "temperature": 0.2,
-                    "max_tokens": 220,
+                    "max_tokens": 500,
                     "response_format": {"type": "json_object"},
                     "messages": [
                         {"role": "system", "content": "You write crisp executive business email subjects and bodies as JSON."},
