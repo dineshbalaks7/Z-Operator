@@ -101,18 +101,25 @@ def _verify_zcrm_api_key(provided_key: str) -> str | None:
         return cached[0]
 
     base_url = os.getenv("ZCRM_API_URL", "http://127.0.0.1:8001").rstrip("/")
-    try:
-        with httpx.Client(timeout=4.0) as client:
-            resp = client.get(f"{base_url}/api/auth/me", headers={"X-API-Key": provided_key})
-        if resp.status_code == 200:
-            data = resp.json()
-            email = str(data.get("email") or "user").strip().lower()
-            safe_email = re.sub(r"[^a-z0-9._-]+", "-", email).strip("-") or "user"
-            user_id = f"zcrm-{safe_email}"
-            _ZCRM_KEY_CACHE[key_hash] = (user_id, now + _ZCRM_CACHE_TTL_SECONDS)
-            return user_id
-    except Exception:
-        return None
+    # Use generous timeout + one retry so Render Free cold starts do not cause spurious 401s.
+    for attempt in range(2):
+        try:
+            with httpx.Client(timeout=25.0) as client:
+                resp = client.get(f"{base_url}/api/auth/me", headers={"X-API-Key": provided_key})
+            if resp.status_code == 200:
+                data = resp.json()
+                email = str(data.get("email") or "user").strip().lower()
+                safe_email = re.sub(r"[^a-z0-9._-]+", "-", email).strip("-") or "user"
+                user_id = f"zcrm-{safe_email}"
+                _ZCRM_KEY_CACHE[key_hash] = (user_id, now + _ZCRM_CACHE_TTL_SECONDS)
+                return user_id
+            return None
+        except (httpx.TimeoutException, httpx.ConnectError):
+            if attempt == 0:
+                continue
+            return None
+        except Exception:
+            return None
     return None
 
 

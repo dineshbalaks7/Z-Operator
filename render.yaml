@@ -38,6 +38,9 @@ services:
         sync: false
       - key: SARVAM_API_KEY
         sync: false
+      # Set EMAIL_TRANSPORT=smtp in Render when SMTP credentials are configured to send real email.
+      - key: EMAIL_TRANSPORT
+        sync: false
       - key: SMTP_HOST
         sync: false
       - key: SMTP_PORT
