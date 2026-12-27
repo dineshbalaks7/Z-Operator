@@ -12,7 +12,7 @@ from app.api.deps import get_db, get_executor
 from app.api.tasks import _to_task_response
 from app.core.config import Settings, get_settings
 from app.core.exceptions import AuthorizationError, NotFoundError
-from app.core.security import get_current_user
+from app.core.security import get_current_user, get_raw_api_key
 from app.db.models import ConversationMessageRecord, ConversationRecord, TaskRecord
 from app.executor.graph import TaskExecutorService
 from app.schemas.task import TaskResponse
@@ -198,6 +198,7 @@ async def send_message(
     conversation_id: str,
     payload: ConversationMessageCreateRequest,
     user_id: str = Depends(get_current_user),
+    raw_api_key: str = Depends(get_raw_api_key),
     db: Session = Depends(get_db),
     executor: TaskExecutorService = Depends(get_executor),
     settings: Settings = Depends(get_settings),
@@ -253,8 +254,16 @@ async def send_message(
     db.commit()
 
     if payload.execute_immediately:
-        await executor.run_task(task.id)
-        db.refresh(task)
+        from app.productivity.zcrm_direct import try_execute_zcrm_direct
+        handled = try_execute_zcrm_direct(
+            db,
+            task=task,
+            raw_api_key=raw_api_key,
+            settings=settings,
+        )
+        if not handled:
+            await executor.run_task(task.id)
+            db.refresh(task)
 
     assistant_msg = ConversationMessageRecord(
         conversation_id=conv.id,

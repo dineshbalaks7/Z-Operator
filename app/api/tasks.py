@@ -12,7 +12,7 @@ from app.api.deps import get_db, get_executor
 from app.core.config import Settings, get_settings
 from app.core.events import event_bus
 from app.core.exceptions import AuthorizationError, NotFoundError, PolicyViolationError
-from app.core.security import get_current_user
+from app.core.security import get_current_user, get_raw_api_key
 from app.db.models import (
     ActionLogRecord,
     ApprovalRequestRecord,
@@ -89,6 +89,7 @@ def _get_owned_task(db: Session, task_id: str, user_id: str) -> TaskRecord:
 async def create_task(
     payload: TaskCreateRequest,
     user_id: str = Depends(get_current_user),
+    raw_api_key: str = Depends(get_raw_api_key),
     db: Session = Depends(get_db),
     executor: TaskExecutorService = Depends(get_executor),
     settings: Settings = Depends(get_settings),
@@ -116,8 +117,18 @@ async def create_task(
     db.refresh(task)
 
     if payload.execute_immediately:
-        await executor.run_task(task.id)
-        db.refresh(task)
+        handled = False
+        if payload.enquiry_fields is None:
+            from app.productivity.zcrm_direct import try_execute_zcrm_direct
+            handled = try_execute_zcrm_direct(
+                db,
+                task=task,
+                raw_api_key=raw_api_key,
+                settings=settings,
+            )
+        if not handled:
+            await executor.run_task(task.id)
+            db.refresh(task)
 
     return _to_task_response(task, db, settings)
 

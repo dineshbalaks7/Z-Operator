@@ -153,6 +153,14 @@ def get_current_user(
     return verify_api_key(token, settings)
 
 
+def get_raw_api_key(
+    x_api_key: str | None = Security(api_key_header),
+    credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
+) -> str:
+    """Return the caller's raw API key for pass-through to Z-CRM read APIs (never logged/stored)."""
+    return (x_api_key or (credentials.credentials if credentials else "") or "").strip()
+
+
 def extract_user_optional_header(
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     settings: Settings = Depends(get_settings),
