@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, status
 from pydantic import BaseModel, Field
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db, get_executor
@@ -113,11 +114,21 @@ def list_conversations(
         .order_by(ConversationRecord.updated_at.desc())
         .all()
     )
+    if not convs:
+        return []
+    conv_ids = [c.id for c in convs]
+    count_rows = (
+        db.query(ConversationMessageRecord.conversation_id, func.count(ConversationMessageRecord.id))
+        .filter(ConversationMessageRecord.conversation_id.in_(conv_ids))
+        .group_by(ConversationMessageRecord.conversation_id)
+        .all()
+    )
+    counts = {cid: int(cnt) for cid, cnt in count_rows}
     return [
         ConversationSummaryResponse(
             id=c.id,
             title=c.title,
-            message_count=len(c.messages),
+            message_count=counts.get(c.id, 0),
             created_at=c.created_at,
             updated_at=c.updated_at,
         )
@@ -154,14 +165,70 @@ def get_conversation(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> ConversationDetailResponse:
+    from app.db.models import ExtractionResultRecord
+    from app.schemas.llm import LLMUsageSummary
+
     conv = _get_owned_conversation(db, conversation_id, user_id)
+    messages = (
+        db.query(ConversationMessageRecord)
+        .filter(ConversationMessageRecord.conversation_id == conv.id)
+        .order_by(ConversationMessageRecord.created_at.asc())
+        .all()
+    )
+    task_ids = sorted({m.task_id for m in messages if m.task_id})
+    tasks_by_id: dict[str, TaskRecord] = {}
+    excel_task_ids: set[str] = set()
+    if task_ids:
+        tasks = (
+            db.query(TaskRecord)
+            .filter(TaskRecord.id.in_(task_ids), TaskRecord.user_id == user_id)
+            .all()
+        )
+        tasks_by_id = {t.id: t for t in tasks}
+        excel_rows = (
+            db.query(ExtractionResultRecord.task_id)
+            .filter(
+                ExtractionResultRecord.task_id.in_(list(tasks_by_id.keys())),
+                ExtractionResultRecord.excel_file_path.isnot(None),
+            )
+            .distinct()
+            .all()
+        )
+        excel_task_ids = {row[0] for row in excel_rows}
+
     msg_responses: list[ConversationMessageResponse] = []
-    for m in conv.messages:
+    for m in messages:
         task_resp = None
-        if m.task_id:
-            t = db.query(TaskRecord).filter(TaskRecord.id == m.task_id).first()
-            if t and t.user_id == user_id:
-                task_resp = _to_task_response(t, db, settings)
+        t = tasks_by_id.get(m.task_id) if m.task_id else None
+        if t is not None:
+            task_resp = TaskResponse(
+                id=t.id,
+                user_id=t.user_id,
+                browser_session_id=t.browser_session_id,
+                instruction=t.instruction,
+                target_url=t.target_url,
+                status=t.status,
+                current_node=t.current_node,
+                intent_json=t.intent_json,
+                plan_json=t.plan_json,
+                verification_json=t.verification_json,
+                clarification_question=t.clarification_question,
+                error_message=t.error_message,
+                llm_usage=LLMUsageSummary(
+                    calls_used=t.llm_calls_used or 0,
+                    max_calls=t.max_llm_calls,
+                    tokens_used=t.llm_tokens_used or 0,
+                    max_tokens=t.max_total_tokens,
+                    cache_hits=t.cache_hits or 0,
+                    provider=settings.llm_provider,
+                    model=settings.llm_model,
+                ),
+                excel_download_url=f"/api/v1/results/{t.id}/excel" if t.id in excel_task_ids else None,
+                created_at=t.created_at,
+                started_at=t.started_at,
+                completed_at=t.completed_at,
+                updated_at=t.updated_at,
+            )
         msg_responses.append(
             ConversationMessageResponse(
                 id=m.id,
@@ -213,29 +280,17 @@ async def send_message(
         new_content=clean_content,
     )
 
-    # Auto-title conversation from the very first message
-    if len(conv.messages) == 0 or conv.title == "New chat":
+    # Auto-title conversation from the very first message (avoid lazy-loading all messages)
+    if conv.title == "New chat":
         conv.title = clean_content[:56] + ("..." if len(clean_content) > 56 else "")
 
-    user_msg = ConversationMessageRecord(
-        conversation_id=conv.id,
-        user_id=user_id,
-        role="user",
-        content=clean_content,
-    )
-    db.add(user_msg)
-    conv.updated_at = datetime.now(timezone.utc)
-    db.commit()
-    db.refresh(user_msg)
-
-    from app.core.destinations import resolve_crm_target
+    from app.core.destinations import CRM_REQUEST, resolve_crm_target
     resolved_url = resolve_crm_target(clean_content, payload.target_url, user_id=user_id, settings=settings)
-    from app.core.destinations import CRM_REQUEST
     if not resolved_url and CRM_REQUEST.search(clean_content):
         # Old conversation URLs must not choose the CRM for a new unbound request.
         contextual_instruction = clean_content
 
-    # Execute task with compact conversation memory attached
+    now = datetime.now(timezone.utc)
     task = TaskRecord(
         user_id=user_id,
         browser_session_id=payload.browser_session_id,
@@ -247,10 +302,17 @@ async def send_message(
         checkpoint_json={"redact_screenshots": False, "conversation_id": conv.id},
     )
     db.add(task)
-    db.commit()
-    db.refresh(task)
+    db.flush()
 
-    user_msg.task_id = task.id
+    user_msg = ConversationMessageRecord(
+        conversation_id=conv.id,
+        user_id=user_id,
+        role="user",
+        content=clean_content,
+        task_id=task.id,
+    )
+    db.add(user_msg)
+    conv.updated_at = now
     db.commit()
 
     if payload.execute_immediately:
@@ -275,15 +337,19 @@ async def send_message(
     db.add(assistant_msg)
     conv.updated_at = datetime.now(timezone.utc)
     db.commit()
-    db.refresh(assistant_msg)
-    db.refresh(conv)
 
+    msg_count = int(
+        db.query(func.count(ConversationMessageRecord.id))
+        .filter(ConversationMessageRecord.conversation_id == conv.id)
+        .scalar()
+        or 0
+    )
     task_resp = _to_task_response(task, db, settings)
     return ConversationTurnResponse(
         conversation=ConversationSummaryResponse(
             id=conv.id,
             title=conv.title,
-            message_count=len(conv.messages),
+            message_count=msg_count,
             created_at=conv.created_at,
             updated_at=conv.updated_at,
         ),

@@ -728,11 +728,6 @@ def try_execute_zcrm_direct(
         "checks": checks,
         "checked_at": extracted_at.isoformat(),
     }
-    task.checkpoint_json = {
-        **(task.checkpoint_json or {}),
-        "latest_extraction_id": None,
-        "excel_file_path": str(excel_path),
-    }
     db.flush()
     task.checkpoint_json = {
         **(task.checkpoint_json or {}),
