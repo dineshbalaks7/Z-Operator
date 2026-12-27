@@ -22,10 +22,12 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
+from app.core.events import event_bus
 from app.core.exceptions import ValidationFailedError
 from app.core.logging import get_logger
 from app.db.models import (
     ActionLogRecord,
+    ConversationMessageRecord,
     ExtractionResultRecord,
     TaskRecord,
 )
@@ -490,6 +492,37 @@ def _rank_rows(entity: str, cols: list[str], rows: list[dict[str, Any]], limit: 
     return rank_amount_rows(cols, rows, limit, reverse=reverse)
 
 
+def _finalize_direct_task(db: Session, task: TaskRecord) -> None:
+    """Sync any attached assistant message and publish SSE completion for UI callers."""
+    from app.core.task_summary import task_summary_text
+
+    assistant = (
+        db.query(ConversationMessageRecord)
+        .filter_by(task_id=task.id, user_id=task.user_id, role="assistant")
+        .first()
+    )
+    if assistant is not None:
+        assistant.content = task_summary_text(task)
+    db.commit()
+    db.refresh(task)
+    event_type = (
+        "task_completed"
+        if task.status == "completed"
+        else "task_failed"
+        if task.status == "failed"
+        else "task_paused"
+    )
+    event_bus.publish(
+        task.id,
+        event_type,
+        {
+            "status": task.status,
+            "verification": task.verification_json,
+            "error": task.error_message,
+        },
+    )
+
+
 def try_execute_zcrm_direct(
     db: Session,
     *,
@@ -531,8 +564,7 @@ def try_execute_zcrm_direct(
             },
             "steps": [],
         }
-        db.commit()
-        db.refresh(task)
+        _finalize_direct_task(db, task)
         return True
 
     t0 = datetime.now(timezone.utc)
@@ -594,8 +626,7 @@ def try_execute_zcrm_direct(
         task.completed_at = datetime.now(timezone.utc)
         task.error_message = exc.message
         task.verification_json = {"verified": False, "source": "zcrm_direct_api", "checks": {}}
-        db.commit()
-        db.refresh(task)
+        _finalize_direct_task(db, task)
         return True
 
     processed = process_extracted_table(
@@ -708,6 +739,5 @@ def try_execute_zcrm_direct(
         "latest_extraction_id": ext.id,
         "excel_file_path": str(excel_path),
     }
-    db.commit()
-    db.refresh(task)
+    _finalize_direct_task(db, task)
     return True

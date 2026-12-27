@@ -137,6 +137,7 @@ async def create_task(
 async def execute_task(
     task_id: str,
     user_id: str = Depends(get_current_user),
+    raw_api_key: str = Depends(get_raw_api_key),
     db: Session = Depends(get_db),
     executor: TaskExecutorService = Depends(get_executor),
     settings: Settings = Depends(get_settings),
@@ -153,7 +154,17 @@ async def execute_task(
             redact_screenshots=plan.get('redact_screenshots', False), prepared_task_id=task.id,
         )
     else:
-        await executor.run_task(task.id)
+        handled = False
+        if task.plan_json is None:
+            from app.productivity.zcrm_direct import try_execute_zcrm_direct
+            handled = try_execute_zcrm_direct(
+                db,
+                task=task,
+                raw_api_key=raw_api_key,
+                settings=settings,
+            )
+        if not handled:
+            await executor.run_task(task.id)
     db.refresh(task)
     return _to_task_response(task, db, settings)
 

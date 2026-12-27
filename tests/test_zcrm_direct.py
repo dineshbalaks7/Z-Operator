@@ -343,3 +343,47 @@ def test_get_raw_api_key_extracts_header_or_bearer():
     assert get_raw_api_key(x_api_key=" zcrm_abc ", credentials=None) == "zcrm_abc"
     assert get_raw_api_key(x_api_key=None, credentials=HTTPAuthorizationCredentials(scheme="Bearer", credentials="zcrm_xyz")) == "zcrm_xyz"
     assert get_raw_api_key(x_api_key=None, credentials=None) == ""
+
+
+@pytest.mark.asyncio
+async def test_two_step_ui_flow_uses_zcrm_direct_and_updates_assistant_message(test_settings, db_session, monkeypatch):
+    from app.api.conversations import ConversationMessageCreateRequest, send_message
+    from app.api.tasks import execute_task
+    from app.db.models import ConversationMessageRecord, ConversationRecord
+
+    monkeypatch.setenv("ZCRM_API_URL", "https://z-crm-backend.onrender.com")
+    monkeypatch.setenv("ZCRM_FRONTEND_URL", "https://z-crm-snowy.vercel.app")
+    cfg = test_settings.model_copy(update={"zcrm_frontend_url": "https://z-crm-snowy.vercel.app"})
+
+    conv = ConversationRecord(user_id="zcrm-admin-meridiancrm.demo", title="UI flow")
+    db_session.add(conv)
+    db_session.commit()
+
+    # Step 1: exact call AskWorkspace makes (execute_immediately=False)
+    turn = await send_message(
+        conversation_id=conv.id,
+        payload=ConversationMessageCreateRequest(content="Open the CRM and show all new leads.", execute_immediately=False),
+        user_id="zcrm-admin-meridiancrm.demo",
+        raw_api_key="zcrm_valid_test_key",
+        db=db_session,
+        executor=None,
+        settings=cfg,
+    )
+    assert turn.task.status == "pending"
+
+    # Step 2: exact follow-up call AskWorkspace makes (POST /api/v1/tasks/{id}/execute)
+    with patch("app.productivity.zcrm_direct.httpx.Client", _FakeHttpxClient):
+        finished = await execute_task(
+            task_id=turn.task.id,
+            user_id="zcrm-admin-meridiancrm.demo",
+            raw_api_key="zcrm_valid_test_key",
+            db=db_session,
+            executor=None,
+            settings=cfg,
+        )
+    assert finished.status == "completed"
+    assert finished.verification_json["source"] == "zcrm_direct_api"
+    assert finished.excel_download_url == f"/api/v1/results/{turn.task.id}/excel"
+
+    asst = db_session.query(ConversationMessageRecord).filter_by(task_id=turn.task.id, role="assistant").one()
+    assert "2" in asst.content and "record" in asst.content.lower()
