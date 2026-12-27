@@ -274,183 +274,337 @@ export function AskWorkspace({
     setMessages((prev) => [...prev, optimisticUserMsg]);
 
     try {
-      // Intercept "send this on telegram" / "send report to telegram" using configured Telegram Bot
-      const isTelegramSend =
-        !overrideInstruction &&
-        /\b(send|share|post|forward)\b.*\b(telegram|tg)\b/i.test(rawText);
-      if (isTelegramSend) {
-        const wantsReport = /\b(report|excel|xlsx|csv|file|sheet)\b/i.test(rawText) || Boolean(sourceTask);
-        if (wantsReport) {
-          const latestReport = await resolveConversationReport(sourceTask, api);
-          const res = await api.sendTelegramReport({
-            report_id: latestReport.id,
-            caption: `Report: ${latestReport.name || 'Z-Operator Report'}`,
+      // Let Groq LLM choose the execution path (email / telegram / whatsapp / rank_table / browser_task)
+      const prevExt = prevReview?.extractions?.[0];
+      if (!overrideInstruction && !selectedWorkflowId) {
+        let contacts: Array<{ name: string; role: string; email: string; whatsapp: string; telegram_chat_id?: string }> = [];
+        try {
+          const saved = localStorage.getItem('zop_team_contacts');
+          if (saved) contacts = JSON.parse(saved);
+        } catch {
+          // ignore invalid contacts
+        }
+        const lastAssistant = [...messages].reverse().find((m) => m.role === 'assistant' && m.content?.trim());
+        const recentTurns = messages
+          .slice(-6)
+          .filter((m) => m.content?.trim())
+          .map((m) => `${m.role}: ${m.content.trim().slice(0, 220)}`);
+        const decision = await api
+          .routeInstruction({
+            message: rawText,
+            has_extraction: Boolean(prevExt && prevExt.rows_json?.length > 0),
+            columns: prevExt?.columns_json || [],
+            row_count: prevExt?.rows_json?.length || 0,
+            last_assistant_message: lastAssistant?.content || '',
+            source_instruction: sourceTask?.instruction || '',
+            recent_turns: recentTurns,
+            team_contacts: contacts,
+          })
+          .catch(() => ({
+            action: 'browser_task' as const,
+            recipient_name: '',
+            recipient_value: '',
+            subject: '',
+            body: '',
+            date_filter: '',
+            date_column: '',
+            column_filters: {} as Record<string, string>,
+            rank_by: '',
+            rank_direction: 'desc' as const,
+            rank_limit: null,
+            reason: 'route fallback',
+          }));
+
+        if (decision.action === 'ask_clarification' && decision.body?.trim()) {
+          // Preserve extracted table on screen so the follow-up turn can rank/filter it!
+          setActiveTask(prevTask);
+          setReview(prevReview);
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `clarify-a-${Date.now()}`,
+              conversation_id: activeConvId || 'clarify',
+              role: 'assistant',
+              content: decision.body.trim(),
+              task_id: null,
+              task: null,
+              created_at: new Date().toISOString(),
+            },
+          ]);
+          return;
+        }
+
+        const dateFilterStr = decision.date_filter?.trim() || '';
+        const colFilters = decision.column_filters && Object.keys(decision.column_filters).length > 0 ? decision.column_filters : null;
+        if (decision.action === 'filter_table' && prevExt && prevExt.rows_json?.length > 0 && (dateFilterStr || colFilters)) {
+          const filtered = colFilters
+            ? await api.filterTableRows({
+                columns: prevExt.columns_json || Object.keys(prevExt.rows_json[0]),
+                rows: prevExt.rows_json,
+                column_filters: colFilters,
+                date_filter: dateFilterStr || undefined,
+                date_column: decision.date_column?.trim() || undefined,
+              })
+            : await api.filterTableByDate({
+                columns: prevExt.columns_json || Object.keys(prevExt.rows_json[0]),
+                rows: prevExt.rows_json,
+                date_filter: dateFilterStr,
+                date_column: decision.date_column?.trim() || undefined,
+              });
+          const nextExt = {
+            ...prevExt,
+            rows_json: filtered.rows,
+            deduped_row_count: filtered.deduped_row_count,
+            metadata_json: {
+              ...(prevExt.metadata_json || {}),
+              ...(dateFilterStr ? { date_filter: filtered.date_filter_meta } : {}),
+              ...(colFilters && 'column_filter_meta' in filtered ? { column_filter: filtered.column_filter_meta } : {}),
+            },
+          };
+          setActiveTask(prevTask);
+          setReview({
+            ...prevReview,
+            extractions: [nextExt],
           });
+          setShowExtractionTable(true);
+          const descParts: string[] = [];
+          if (colFilters) {
+            descParts.push(Object.entries(colFilters).map(([k, v]) => `${k} = ${v}`).join(', '));
+          }
+          if (dateFilterStr) {
+            const colName = filtered.date_filter_meta?.column || 'Created';
+            const rangeText = filtered.date_filter_meta?.start_date
+              ? `${filtered.date_filter_meta.start_date} to ${filtered.date_filter_meta.end_date}`
+              : dateFilterStr;
+            descParts.push(`${colName} (${rangeText})`);
+          }
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `filter-a-${Date.now()}`,
+              conversation_id: activeConvId || 'followup',
+              role: 'assistant',
+              content: `Filtered the ${filtered.raw_row_count} extracted records by ${descParts.join(' and ')} — ${filtered.deduped_row_count} matching record(s).`,
+              task_id: null,
+              task: null,
+              created_at: new Date().toISOString(),
+            },
+          ]);
+          return;
+        }
+
+        const isLocalRank =
+          decision.action === 'rank_table' ||
+          decision.action === 'send_telegram' ||
+          decision.action === 'send_email' ||
+          decision.action === 'send_whatsapp' ||
+          (decision.action === 'browser_task' &&
+            Boolean(decision.rank_limit) &&
+            /\b(of\s+those|from\s+those|rank\s+those|among\s+those|these\s+records|those\s+(?:leads|enquiries|records|rows|customers))\b/i.test(rawText));
+
+        let activeExt = prevExt;
+        let rankedSummaryText = '';
+        if (isLocalRank && decision.rank_limit && prevExt && prevExt.rows_json?.length > 0) {
+          const limit = Math.max(1, Math.min(Number(decision.rank_limit) || 5, prevExt.rows_json.length));
+          const isAsc = decision.rank_direction === 'asc';
+          const parseNum = (v: any): number => {
+            if (typeof v === 'number') return v;
+            const cleaned = String(v ?? '').replace(/[^0-9.\-]/g, '');
+            const n = parseFloat(cleaned);
+            return Number.isFinite(n) ? n : NaN;
+          };
+          const parseDateMs = (v: any): number => {
+            const s = String(v ?? '').trim();
+            if (!s || s === '—') return NaN;
+            const t = Date.parse(s);
+            return Number.isFinite(t) ? t : NaN;
+          };
+          const cols = prevExt.columns_json || Object.keys(prevExt.rows_json[0]);
+          const wanted = (decision.rank_by || '').trim().toLowerCase();
+          let sortCol =
+            (wanted && cols.find((c) => c.toLowerCase() === wanted || c.toLowerCase().includes(wanted))) ||
+            '';
+          if (!sortCol && /date|created|recent|new|old|time/.test(wanted)) {
+            sortCol = cols.find((c) => /\b(created|date|added|contacted)\b/i.test(c)) || '';
+          }
+          if (!sortCol) {
+            sortCol =
+              cols.find((c) => /\b(value|amount|total|revenue|price|cost|deal|budget)\b/i.test(c)) ||
+              cols.find((c) => prevExt.rows_json.some((r: any) => String(r[c] ?? '').includes('$') || !Number.isNaN(parseNum(r[c])))) ||
+              cols[0] ||
+              '';
+          }
+          const isDateCol = /\b(created|date|added|contacted)\b/i.test(sortCol);
+          const sorted = [...prevExt.rows_json];
+          if (sortCol) {
+            sorted.sort((a: any, b: any) => {
+              if (isDateCol) {
+                const da = parseDateMs(a[sortCol]);
+                const db = parseDateMs(b[sortCol]);
+                if (Number.isNaN(da) && Number.isNaN(db)) return 0;
+                if (Number.isNaN(da)) return 1;
+                if (Number.isNaN(db)) return -1;
+                return isAsc ? da - db : db - da;
+              }
+              const na = parseNum(a[sortCol]);
+              const nb = parseNum(b[sortCol]);
+              if (!Number.isNaN(na) && !Number.isNaN(nb)) {
+                return isAsc ? na - nb : nb - na;
+              }
+              return isAsc
+                ? String(a[sortCol] ?? '').localeCompare(String(b[sortCol] ?? ''))
+                : String(b[sortCol] ?? '').localeCompare(String(a[sortCol] ?? ''));
+            });
+          }
+          const sliced = sorted.slice(0, limit);
+          const label = sortCol
+            ? `${isAsc ? 'Lowest' : 'Top'} ${sliced.length} by ${sortCol}`
+            : `First ${sliced.length} records`;
+          const summaryLines = sliced.map((r: any, idx: number) => {
+            const nameCol = cols[0];
+            const valPart = sortCol && r[sortCol] !== undefined ? ` — ${r[sortCol]}` : '';
+            return `${idx + 1}. ${String(r[nameCol] ?? '').trim()}${valPart}`;
+          });
+          rankedSummaryText = `${label}:\n${summaryLines.join('\n')}`;
+          activeExt = { ...prevExt, rows_json: sliced, deduped_row_count: sliced.length };
+          setActiveTask(prevTask);
+          setReview({
+            ...prevReview,
+            extractions: [activeExt],
+          });
+          setShowExtractionTable(true);
+        }
+
+        if ((decision.action === 'rank_table' || (isLocalRank && decision.action === 'browser_task')) && rankedSummaryText) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `top-a-${Date.now()}`,
+              conversation_id: activeConvId || 'followup',
+              role: 'assistant',
+              content: rankedSummaryText,
+              task_id: null,
+              task: null,
+              created_at: new Date().toISOString(),
+            },
+          ]);
+          return;
+        }
+
+        if (decision.action === 'send_telegram') {
+          const chatOverride = decision.recipient_value?.trim() || undefined;
+          const wantsReport = Boolean(activeExt?.rows_json?.length || sourceTask);
+          if (wantsReport) {
+            const targetReport =
+              activeExt && activeExt.rows_json?.length > 0
+                ? await api.createReport({
+                    name: rankedSummaryText
+                      ? rankedSummaryText.split('\n')[0].replace(/:$/, '')
+                      : sourceTask?.instruction?.slice(0, 60) || 'Z-CRM Report',
+                    file_format: 'xlsx',
+                    rows: activeExt.rows_json,
+                    columns: activeExt.columns_json,
+                    task_id: prevTask?.id || sourceTask?.id || undefined,
+                    source_url: activeExt.source_url || undefined,
+                    evidence_refs: activeExt.id ? [activeExt.id] : [],
+                  })
+                : await resolveConversationReport(sourceTask, api);
+            const cleanBody = decision.body && !decision.body.includes('...') ? decision.body.trim() : '';
+            const caption = rankedSummaryText
+              ? `${cleanBody ? cleanBody + '\n\n' : ''}${rankedSummaryText}`
+              : cleanBody || `Report: ${targetReport.name}`;
+            const res = await api.sendTelegramReport({
+              report_id: targetReport.id,
+              caption,
+              chat_id: chatOverride,
+            });
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: `tg-a-${Date.now()}`,
+                conversation_id: activeConvId || 'telegram',
+                role: 'assistant',
+                content: `Sent "${res.report_name || targetReport.name}" (${activeExt?.rows_json?.length ?? targetReport.record_count} rows) to Telegram (chat ${res.chat_id}).`,
+                task_id: null,
+                task: null,
+                created_at: new Date().toISOString(),
+              },
+            ]);
+            toast.push('Sent to Telegram', 'success', res.report_name || targetReport.name);
+            return;
+          }
+          const textToSend = decision.body?.trim() || lastAssistant?.content?.trim() || rawText;
+          const res = await api.sendTelegramMessage({ text: textToSend, chat_id: chatOverride });
           setMessages((prev) => [
             ...prev,
             {
               id: `tg-a-${Date.now()}`,
               conversation_id: activeConvId || 'telegram',
               role: 'assistant',
-              content: `Sent "${res.report_name || latestReport.name}" to Telegram (chat ${res.chat_id}).`,
+              content: `Sent message to Telegram (chat ${res.chat_id}).`,
               task_id: null,
               task: null,
               created_at: new Date().toISOString(),
             },
           ]);
-          toast.push('Sent to Telegram', 'success', res.report_name || latestReport.name);
+          toast.push('Sent to Telegram', 'success', `Chat ${res.chat_id}`);
           return;
         }
-        const lastAssistant = [...messages].reverse().find((m) => m.role === 'assistant' && m.content?.trim());
-        const textToSend = lastAssistant?.content?.trim() || rawText;
-        const res = await api.sendTelegramMessage({ text: textToSend });
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: `tg-a-${Date.now()}`,
-            conversation_id: activeConvId || 'telegram',
-            role: 'assistant',
-            content: `Sent message to Telegram (chat ${res.chat_id}).`,
-            task_id: null,
-            task: null,
-            created_at: new Date().toISOString(),
-          },
-        ]);
-        toast.push('Sent to Telegram', 'success', `Chat ${res.chat_id}`);
-        return;
-      }
 
-      // Instant follow-up: "top 5", "highest 5 by amount", "lowest 3", "bottom 5" on extracted rows
-      const topMatch = /\b(top|highest|best|largest|biggest|bottom|lowest|smallest|first)\s+(\d+)\b/i.exec(rawText);
-      const prevExt = prevReview?.extractions?.[0];
-      if (topMatch && !overrideInstruction && prevExt && prevExt.rows_json?.length > 0) {
-        const keyword = topMatch[1].toLowerCase();
-        const limit = Math.max(1, Math.min(Number(topMatch[2]) || 5, prevExt.rows_json.length));
-        const isAsc = keyword === 'bottom' || keyword === 'lowest' || keyword === 'smallest';
-        const isAmountSort = keyword !== 'first';
-
-        const parseNum = (v: any): number => {
-          if (typeof v === 'number') return v;
-          const cleaned = String(v ?? '').replace(/[^0-9.\-]/g, '');
-          const n = parseFloat(cleaned);
-          return Number.isFinite(n) ? n : NaN;
-        };
-
-        const cols = prevExt.columns_json || Object.keys(prevExt.rows_json[0]);
-        const valueCol =
-          cols.find((c) => /\b(value|amount|total|revenue|price|cost|deal|budget)\b/i.test(c)) ||
-          cols.find((c) => prevExt.rows_json.some((r: any) => String(r[c] ?? '').includes('$') || !Number.isNaN(parseNum(r[c])))) ||
-          '';
-
-        const sorted = [...prevExt.rows_json];
-        if (isAmountSort && valueCol) {
-          sorted.sort((a: any, b: any) => {
-            const na = parseNum(a[valueCol]);
-            const nb = parseNum(b[valueCol]);
-            if (Number.isNaN(na) && Number.isNaN(nb)) return 0;
-            if (Number.isNaN(na)) return 1;
-            if (Number.isNaN(nb)) return -1;
-            return isAsc ? na - nb : nb - na;
-          });
-        }
-        const sliced = sorted.slice(0, limit);
-        const label = isAmountSort && valueCol
-          ? `${isAsc ? 'Lowest' : 'Top'} ${sliced.length} by ${valueCol}`
-          : `First ${sliced.length} records`;
-
-        const summaryLines = sliced.map((r: any, idx: number) => {
-          const nameCol = cols[0];
-          const valPart = valueCol && r[valueCol] !== undefined ? ` — ${r[valueCol]}` : '';
-          return `${idx + 1}. ${String(r[nameCol] ?? '').trim()}${valPart}`;
-        });
-
-        setActiveTask(prevTask);
-        setReview({
-          ...prevReview,
-          extractions: [
-            {
-              ...prevExt,
-              rows_json: sliced,
-              deduped_row_count: sliced.length,
-            },
-          ],
-        });
-        setShowExtractionTable(true);
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: `top-a-${Date.now()}`,
-            conversation_id: activeConvId || 'followup',
-            role: 'assistant',
-            content: `${label}:\n${summaryLines.join('\n')}`,
-            task_id: null,
-            task: null,
-            created_at: new Date().toISOString(),
-          },
-        ]);
-        return;
-      }
-
-      // Intercept "send this as a mail to CEO / Team Lead / Manager" using saved Team Contacts
-      const sendMatch = /\b(send|email|mail)\b.*\bto\b\s+(?:the\s+)?(.+?)(?:\s+as\s+(?:a\s+)?(?:mail|email|whatsapp)|\s+mail|\s+email|\s+on\s+whatsapp)?\.?$/i.exec(rawText);
-      if (sendMatch && !overrideInstruction) {
-        const query = sendMatch[2].trim().toLowerCase();
-        const isWhatsapp = /\bwhatsapp\b/i.test(rawText);
-        let contacts: Array<{ name: string; role: string; email: string; whatsapp: string }> = [];
-        try {
-          const saved = localStorage.getItem('zop_team_contacts');
-          if (saved) contacts = JSON.parse(saved);
-        } catch {
-          // ignore
-        }
-        const matches = contacts.filter(
-          (c) =>
-            c.role.trim().toLowerCase() === query ||
-            c.name.trim().toLowerCase() === query ||
-            c.role.toLowerCase().split(/[/,&]/).some(role => role.trim() === query)
-        );
-        if (matches.length > 1) throw new Error('Multiple Team Contacts match that recipient. Use their full name.');
-        const matched = matches[0];
-        if (matched) {
-          const recipient = isWhatsapp ? matched.whatsapp : matched.email;
+        if (decision.action === 'send_email' || decision.action === 'send_whatsapp') {
+          const isWhatsapp = decision.action === 'send_whatsapp';
+          const recipient = decision.recipient_value?.trim();
           if (!recipient) {
-            throw new Error(`No ${isWhatsapp ? 'WhatsApp number' : 'email'} saved for ${matched.name} in Team Contacts.`);
+            throw new Error(
+              `Could not determine which ${isWhatsapp ? 'WhatsApp number' : 'email'} to send to. Check Team Contacts or include their name/email.`,
+            );
           }
-          const latestReport = await resolveConversationReport(sourceTask, api);
-          let emailSubject = latestReport.name || 'Z-Operator Report';
-          let emailBody = 'Attached is the report from our current conversation.';
-          try {
-            const drafted = await api.draftDeliveryCopy({
-              raw_title: latestReport.name || sourceTask?.instruction || 'Z-CRM Report',
-              recipient_name: matched.name,
-              record_count: latestReport.record_count,
-            });
-            if (drafted.subject) emailSubject = drafted.subject;
-            if (drafted.body) emailBody = drafted.body;
-          } catch {
-            // keep default fallback if draft fails
+          const targetReport =
+            activeExt && activeExt.rows_json?.length > 0
+              ? await api.createReport({
+                  name: rankedSummaryText
+                    ? rankedSummaryText.split('\n')[0].replace(/:$/, '')
+                    : sourceTask?.instruction?.slice(0, 60) || 'Z-CRM Report',
+                  file_format: 'xlsx',
+                  rows: activeExt.rows_json,
+                  columns: activeExt.columns_json,
+                  task_id: prevTask?.id || sourceTask?.id || undefined,
+                  source_url: activeExt.source_url || undefined,
+                  evidence_refs: activeExt.id ? [activeExt.id] : [],
+                })
+              : sourceTask
+                ? await resolveConversationReport(sourceTask, api)
+                : (await api.listReports())[0];
+          if (!targetReport) {
+            throw new Error('No generated report found yet. Run a report or extraction query first.');
           }
+          const emailSubject = decision.subject?.trim() || targetReport.name || 'Z-Operator Report';
+          const cleanBody = decision.body && !decision.body.includes('...') ? decision.body.trim() : '';
+          const emailBody = rankedSummaryText
+            ? `${cleanBody || 'Please find attached the requested records.'}\n\n${rankedSummaryText}`
+            : cleanBody || 'Attached is the latest verified report from Z-Operator.';
           await api.previewDelivery({
-            report_id: latestReport.id,
-            task_id: sourceTask!.id,
+            report_id: targetReport.id,
+            task_id: targetReport.task_id || sourceTask?.id || undefined,
             channel: isWhatsapp ? 'whatsapp' : 'email',
             recipients: [recipient],
             subject: emailSubject,
             message_template: emailBody,
           });
+          const label = decision.recipient_name ? `${decision.recipient_name} (${recipient})` : recipient;
           setMessages((prev) => [
             ...prev,
             {
               id: `mail-a-${Date.now()}`,
               conversation_id: activeConvId || 'delivery',
               role: 'assistant',
-              content: `Queued ${isWhatsapp ? 'WhatsApp' : 'email'} to ${matched.name} (${recipient}) with subject "${emailSubject}". Open Approval Inbox to Approve & Send.`,
+              content: `Queued ${isWhatsapp ? 'WhatsApp' : 'email'} to ${label} (${activeExt?.rows_json?.length ?? targetReport.record_count} rows) with subject "${emailSubject}". Open Approval Inbox to Approve & Send.`,
               task_id: null,
               task: null,
               created_at: new Date().toISOString(),
             },
           ]);
-          toast.push('Queued for approval', 'success', `${matched.name} · ${recipient}`);
+          toast.push('Queued for approval', 'success', label);
           onApprovalsChanged();
           return;
         }
@@ -543,51 +697,7 @@ export function AskWorkspace({
         const finished = cancelRequestedRef.current ? await api.cancelTask(turn.task.id) : await api.executeTask(turn.task.id);
         setActiveTask(finished);
         const [rev, detail] = await Promise.all([api.reviewTask(finished.id), api.getConversation(convId)]);
-        let finalRev = rev;
-        const ext = rev?.extractions?.[0];
-        if (ext && ext.rows_json?.length > 0 && /\b(today|yesterday|last\s+7\s+days|this\s+week)\b/i.test(rawText)) {
-          const cols = ext.columns_json || Object.keys(ext.rows_json[0]);
-          const dateCol = cols.find((c) => /\b(created|added|date)\b/i.test(c) && !/contacted/i.test(c));
-          if (dateCol) {
-            const now = new Date();
-            const fmtLocal = (d: Date) =>
-              d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }).toLowerCase();
-            const isoDay = (d: Date) => d.toISOString().slice(0, 10);
-            const wantsToday = /\btoday\b/i.test(rawText);
-            const wantsYesterday = /\byesterday\b/i.test(rawText);
-            const targetDate = new Date(now);
-            if (wantsYesterday) targetDate.setDate(now.getDate() - 1);
-            const targetFormatted = fmtLocal(targetDate);
-            const targetIso = isoDay(targetDate);
-            const cutoff7 = new Date(now);
-            cutoff7.setDate(now.getDate() - 7);
-
-            const filteredRows = ext.rows_json.filter((row: any) => {
-              const rawVal = String(row[dateCol] ?? '').trim();
-              if (!rawVal || rawVal === '—') return false;
-              const lower = rawVal.toLowerCase();
-              if (wantsToday || wantsYesterday) {
-                if (lower.includes(targetFormatted) || lower.startsWith(targetIso)) return true;
-                const parsed = new Date(rawVal);
-                return !Number.isNaN(parsed.getTime()) && isoDay(parsed) === targetIso;
-              }
-              const parsed = new Date(rawVal);
-              return !Number.isNaN(parsed.getTime()) && parsed >= cutoff7;
-            });
-
-            finalRev = {
-              ...rev,
-              extractions: [
-                {
-                  ...ext,
-                  rows_json: filteredRows,
-                  deduped_row_count: filteredRows.length,
-                },
-              ],
-            };
-          }
-        }
-        setReview(finalRev);
+        setReview(rev);
         setMessages(detail.messages);
         onApprovalsChanged();
       }
@@ -904,22 +1014,26 @@ export function AskWorkspace({
                             size="sm"
                             onClick={async () => {
                               try {
-                                if (activeTask.excel_download_url) {
-                                  await downloadAuthenticatedBlob(
-                                    activeTask.excel_download_url,
-                                    `z_operator_${activeTask.id.slice(0, 8)}.xlsx`,
-                                  );
-                                } else {
-                                  const rep = await api.createReportFromTask({
-                                    task_id: activeTask.id,
+                                if (latestExtraction?.rows_json?.length) {
+                                  const rep = await api.createReport({
                                     name: `Report ${activeTask.id.slice(0, 8)}`,
                                     file_format: 'xlsx',
+                                    rows: latestExtraction.rows_json,
+                                    columns: latestExtraction.columns_json,
+                                    task_id: activeTask.id,
+                                    source_url: latestExtraction.source_url || undefined,
+                                    evidence_refs: latestExtraction.id ? [latestExtraction.id] : [],
                                   });
                                   await downloadAuthenticatedBlob(
                                     rep.download_url,
                                     `${rep.name.replace(/\s+/g, '_')}.xlsx`,
                                   );
                                   toast.push('Excel downloaded', 'success', `${rep.record_count} rows exported.`);
+                                } else if (activeTask.excel_download_url) {
+                                  await downloadAuthenticatedBlob(
+                                    activeTask.excel_download_url,
+                                    `z_operator_${activeTask.id.slice(0, 8)}.xlsx`,
+                                  );
                                 }
                               } catch (e: any) {
                                 toast.push('Download failed', 'error', e?.message || 'Could not export Excel.');

@@ -38,9 +38,14 @@ from app.db.models import (
 )
 from app.dom.extractor import extract_dom_snapshot
 from app.executor.state import ExecutorState
+from app.extraction.column_filter import apply_column_filters
+from app.extraction.date_filter import (
+    apply_relative_date_filter,
+    resolve_task_date_filter,
+)
 from app.extraction.exporter import export_records_to_excel, process_extracted_table
 from app.extraction.ranking import rank_amount_rows
-from app.planner.outcomes import amount_ranking_request, needs_extraction
+from app.planner.outcomes import amount_ranking_request, needs_extraction, ranking_direction
 from app.llm.budget import TaskBudget
 from app.llm.cache import build_cache_key
 from app.llm.gateway import LLMGateway, build_schema_prompt
@@ -689,64 +694,71 @@ class TaskExecutorService:
             expected_row_count=result_data.get("expected_row_count"),
             deduplicate=bool(step.parameters.get("deduplicate", True)),
         )
-        instr_text = str(state.get("instruction", "") or "")
-        date_match = re.search(r"\b(daily|today|yesterday|last\s+7\s+days|this\s+week)\b", instr_text, re.I)
-        if date_match and processed["rows"]:
-            date_col = next(
-                (c for c in processed["columns"] if re.search(r"\b(created|added|date)\b", c, re.I) and "contacted" not in c.lower()),
-                None,
+        raw_instr = str(state.get("instruction", "") or "")
+        current_turn_instr = raw_instr.split("\n\nConversation context:", 1)[0].strip()
+        date_filter_meta: dict[str, Any] = {}
+        intent_params = ((state.get("plan_dict") or {}).get("intent") or {}).get("parameters") or {}
+        date_spec = resolve_task_date_filter(
+            instruction=current_turn_instr,
+            intent_params=intent_params if isinstance(intent_params, dict) else None,
+            steps=[{"step_index": step.step_index, "parameters": step.parameters or {}}],
+        )
+        if date_spec is not None:
+            filtered_rows, date_filter_meta = apply_relative_date_filter(
+                columns=processed["columns"],
+                rows=processed["rows"],
+                date_filter=date_spec,
+                column_hint=(step.parameters or {}).get("date_column"),
+                pagination_complete=result_data.get("pagination_complete"),
             )
-            if date_col:
-                from datetime import timedelta
-                now_local = datetime.now().astimezone().date()
-                kw = date_match.group(1).lower()
-                wants_7 = kw in {"last 7 days", "this week"} or "last" in kw or "week" in kw
-                target_day = now_local - timedelta(days=1) if kw == "yesterday" else now_local
-                cutoff_7 = now_local - timedelta(days=7)
+            processed["rows"] = filtered_rows
+            processed["deduped_row_count"] = len(filtered_rows)
+            if processed["count_verified"]:
+                processed["expected_row_count"] = len(filtered_rows)
 
-                def _parse_row_date(raw_val: Any):
-                    s = str(raw_val or "").strip()
-                    if not s or s == "—":
-                        return None
-                    for fmt in ("%b %d, %Y", "%B %d, %Y", "%Y-%m-%d"):
-                        try:
-                            return datetime.strptime(s[:20], fmt).date()
-                        except ValueError:
-                            pass
-                    try:
-                        return datetime.fromisoformat(s.replace("Z", "+00:00")).date()
-                    except ValueError:
-                        return None
-
-                filtered = []
-                for row in processed["rows"]:
-                    d = _parse_row_date(row.get(date_col))
-                    if d is None:
-                        continue
-                    if wants_7:
-                        if d >= cutoff_7:
-                            filtered.append(row)
-                    elif d == target_day:
-                        filtered.append(row)
-                processed["rows"] = filtered
-                processed["deduped_row_count"] = len(filtered)
-                processed["expected_row_count"] = len(filtered)
-                processed["count_verified"] = True
+        col_filters = (step.parameters or {}).get("column_filters")
+        col_filter_meta: dict[str, Any] = {}
+        if col_filters:
+            filtered_rows, col_filter_meta = apply_column_filters(
+                columns=processed["columns"],
+                rows=processed["rows"],
+                filters=col_filters,
+                pagination_complete=result_data.get("pagination_complete"),
+            )
+            processed["rows"] = filtered_rows
+            processed["deduped_row_count"] = len(filtered_rows)
+            if processed["count_verified"]:
+                processed["expected_row_count"] = len(filtered_rows)
 
         ranking = {}
         ranking_limit = amount_ranking_request(state.get('instruction', ''))
-        if ranking_limit is None and step.parameters.get('sort_by') == 'amount':
+        intent_sort = str(intent_params.get('sort_by') or '').lower() if isinstance(intent_params, dict) else ''
+        step_sort = str((step.parameters or {}).get('sort_by') or '').lower()
+        sort_hint = step_sort or intent_sort
+        if ranking_limit is None and any(tok in sort_hint for tok in ('amount', 'value', 'revenue', 'total')):
+            raw_lim = (step.parameters or {}).get('limit') or (intent_params.get('limit') if isinstance(intent_params, dict) else None)
             try:
-                ranking_limit = int(step.parameters.get('limit', 0))
+                ranking_limit = int(raw_lim or 0)
             except (TypeError, ValueError) as exc:
                 raise ValidationFailedError('An amount ranking needs a numeric result limit.') from exc
             if not 0 < ranking_limit <= 1000:
                 raise ValidationFailedError('An amount ranking needs a result limit between 1 and 1000.')
         if ranking_limit:
-            processed['rows'], ranking = rank_amount_rows(processed['columns'], processed['rows'], ranking_limit)
+            order_hint = str((step.parameters or {}).get('order') or (intent_params.get('order') if isinstance(intent_params, dict) else '') or '').lower()
+            is_desc = False if order_hint == 'asc' else (ranking_direction(state.get('instruction', '')) == 'desc')
+            processed['rows'], ranking = rank_amount_rows(processed['columns'], processed['rows'], ranking_limit, reverse=is_desc)
             if result_data.get('pagination_complete') is not True:
-                raise ValidationFailedError('Cannot rank all enquiries: complete pagination is required. Use paginate_and_extract and ensure all pages finish.')
+                raise ValidationFailedError('Cannot rank all records: complete pagination is required. Use paginate_and_extract and ensure all pages finish.')
             processed['deduped_row_count'] = len(processed['rows'])
+        metadata: dict[str, Any] = {
+            **ranking,
+            "pages_visited": result_data.get("pages_visited", 1),
+            "filter_status": step.parameters.get("filter_status"),
+        }
+        if date_filter_meta:
+            metadata["date_filter"] = date_filter_meta
+        if col_filter_meta:
+            metadata["column_filter"] = col_filter_meta
         rec = ExtractionResultRecord(
             task_id=state["task_id"],
             user_id=state["user_id"],
@@ -758,11 +770,7 @@ class TaskExecutorService:
             expected_row_count=processed["expected_row_count"],
             count_verified=processed["count_verified"],
             duplicates_removed=processed["duplicates_removed"],
-            metadata_json={
-                **ranking,
-                "pages_visited": result_data.get("pages_visited", 1),
-                "filter_status": step.parameters.get("filter_status"),
-            },
+            metadata_json=metadata,
         )
         db.add(rec)
         db.commit()

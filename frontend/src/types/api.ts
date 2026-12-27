@@ -15,8 +15,22 @@ export interface BrowserSession {
   persistent: boolean;
   current_url: string | null;
   status: string;
+  is_live?: boolean;
+  runtime_state?: 'live' | 'stale' | 'closed';
   created_at: string;
   updated_at: string;
+}
+
+export interface BrowserSessionCapacity {
+  max_sessions: number;
+  total_live_sessions: number;
+  own_live_sessions: number;
+  other_live_sessions: number;
+  available_slots: number;
+  persisted_active_count: number;
+  stale_active_count: number;
+  closed_count: number;
+  total_persisted_count: number;
 }
 
 export interface LLMUsageSummary {

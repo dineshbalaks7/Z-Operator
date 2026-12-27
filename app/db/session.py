@@ -1,4 +1,4 @@
-"""SQLAlchemy engine and session management for SQLite."""
+"""SQLAlchemy engine and session management for SQLite and PostgreSQL."""
 
 from __future__ import annotations
 
@@ -13,6 +13,16 @@ class Base(DeclarativeBase):
     pass
 
 
+def normalize_database_url(database_url: str) -> str:
+    """Normalize hosted Postgres URLs to use the psycopg v3 SQLAlchemy driver."""
+    url = database_url.strip()
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg://" + url[len("postgres://") :]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + url[len("postgresql://") :]
+    return url
+
+
 def _ensure_sqlite_dir(database_url: str) -> None:
     if database_url.startswith("sqlite:///") and ":memory:" not in database_url:
         raw_path = database_url.replace("sqlite:///", "", 1)
@@ -20,11 +30,21 @@ def _ensure_sqlite_dir(database_url: str) -> None:
 
 
 def create_db_engine(database_url: str) -> Engine:
-    _ensure_sqlite_dir(database_url)
-    connect_args = {"check_same_thread": False} if database_url.startswith("sqlite") else {}
-    engine = create_engine(database_url, connect_args=connect_args, future=True)
+    normalized_url = normalize_database_url(database_url)
+    _ensure_sqlite_dir(normalized_url)
+    is_sqlite = normalized_url.startswith("sqlite")
+    kwargs: dict = {"future": True}
+    if is_sqlite:
+        kwargs["connect_args"] = {"check_same_thread": False}
+    else:
+        kwargs["pool_pre_ping"] = True
+        kwargs["pool_recycle"] = 300
+        # Neon PgBouncer transaction pooling rejects reused server-side prepared statements.
+        if "-pooler." in normalized_url and normalized_url.startswith("postgresql+psycopg://"):
+            kwargs["connect_args"] = {"prepare_threshold": None}
+    engine = create_engine(normalized_url, **kwargs)
 
-    if database_url.startswith("sqlite"):
+    if is_sqlite:
         @event.listens_for(engine, "connect")
         def _set_sqlite_pragma(dbapi_connection, _connection_record) -> None:
             cursor = dbapi_connection.cursor()
@@ -38,8 +58,8 @@ def create_db_engine(database_url: str) -> Engine:
 
 class DatabaseManager:
     def __init__(self, database_url: str) -> None:
-        self.database_url = database_url
-        self.engine = create_db_engine(database_url)
+        self.database_url = normalize_database_url(database_url)
+        self.engine = create_db_engine(self.database_url)
         self.SessionLocal = sessionmaker(
             bind=self.engine,
             autocommit=False,

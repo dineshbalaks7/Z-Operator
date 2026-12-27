@@ -28,8 +28,19 @@ _EXTRACT_TABLE_JS = """
   });
   const rowEls = Array.from(table.querySelectorAll('tbody tr'));
   const effectiveRows = rowEls.length ? rowEls : Array.from(table.querySelectorAll('tr')).slice(headers.length ? 1 : 0);
+  const EMPTY_STATE_RE = /^(?:no\\s+(?:matching\\s+)?(?:leads?|enquir(?:y|ies)|inquir(?:y|ies)|customers?|records?|results?|data|items?|entries|rows?|follow[- ]?ups?|quotations?|opportunities?)\\s+(?:found|available|match|to display|yet)\\b|no\\s+data\\b|nothing\\s+found\\b|no\\s+results\\b)/i;
   const rows = effectiveRows.map(tr => {
-    const cells = Array.from(tr.querySelectorAll('td, th')).map(td => (td.innerText || '').replace(/\\s+/g, ' ').trim());
+    const cellEls = Array.from(tr.querySelectorAll('td, th'));
+    const cells = cellEls.map(td => (td.innerText || '').replace(/\\s+/g, ' ').trim());
+    const nonEmptyCount = cells.filter(c => c !== '').length;
+    if (nonEmptyCount === 0) return null;
+    if (headers.length >= 2 && cellEls.length === 1) {
+      const span = Number(cellEls[0].getAttribute('colspan') || 1);
+      const onlyText = cells[0] || '';
+      if (span >= 2 || EMPTY_STATE_RE.test(onlyText) || cellEls[0].querySelector('[data-testid="empty-state"], [role="status"]')) {
+        return null;
+      }
+    }
     if (headers.length && cells.length) {
       const obj = {};
       headers.forEach((h, i) => { obj[h || `col_${i+1}`] = cells[i] ?? ''; });
@@ -38,7 +49,7 @@ _EXTRACT_TABLE_JS = """
     const obj = {};
     cells.forEach((c, i) => { obj[`col_${i+1}`] = c; });
     return obj;
-  }).filter(r => Object.values(r).some(v => String(v).trim() !== ''));
+  }).filter(r => r && Object.values(r).some(v => String(v).trim() !== ''));
   return { found: true, headers, rows };
 }
 """

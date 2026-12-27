@@ -15,7 +15,13 @@ from openpyxl.utils import get_column_letter
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import AuthorizationError, NotFoundError, ValidationFailedError
-from app.db.models import ExtractionResultRecord, ReportRecord, TaskRecord, BulkBatchRecord
+from app.db.models import (
+    BulkBatchRecord,
+    ExtractionResultRecord,
+    ReportRecord,
+    ScreenshotEvidenceRecord,
+    TaskRecord,
+)
 from app.productivity.excel_input import sanitize_cell_formula, sanitize_filename
 
 
@@ -201,6 +207,17 @@ def generate_report_from_task(
         raise NotFoundError(f"No extraction data found for task '{task_id}'.")
     if selected_columns and set(selected_columns) - set(ext.columns_json):
         raise ValidationFailedError("Selected columns are not present in the extraction.")
+    screenshot_ids = [
+        row[0]
+        for row in db.query(ScreenshotEvidenceRecord.id)
+        .filter(
+            ScreenshotEvidenceRecord.task_id == task_id,
+            ScreenshotEvidenceRecord.user_id == user_id,
+        )
+        .order_by(ScreenshotEvidenceRecord.created_at.asc())
+        .all()
+    ]
+    evidence_refs = list(dict.fromkeys([ext.id, *screenshot_ids]))
     return generate_report(
         db,
         user_id=user_id,
@@ -217,7 +234,7 @@ def generate_report_from_task(
             "duplicates_removed": ext.duplicates_removed,
             "count_verified": ext.count_verified,
         },
-        evidence_refs=[ext.id],
+        evidence_refs=evidence_refs,
         column_formats=column_formats,
     )
 

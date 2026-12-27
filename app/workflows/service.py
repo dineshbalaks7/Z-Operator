@@ -11,10 +11,15 @@ from sqlalchemy.orm import Session
 from app.core.exceptions import AuthorizationError, NotFoundError, PolicyViolationError, ValidationFailedError
 from app.core.security import redact_obj
 from app.db.models import (
+    ExtractionResultRecord,
     LocatorProposalRecord,
     TaskRecord,
     WorkflowRecord,
     WorkflowVersionRecord,
+)
+from app.extraction.date_filter import (
+    is_extraction_action,
+    resolve_task_date_filter,
 )
 from app.schemas.plan import RiskLevel
 from app.schemas.workflow import (
@@ -217,6 +222,36 @@ def promote_verified_task_to_workflow(
     if not raw_steps:
         raise ValidationFailedError("Task plan has no steps to promote.")
 
+    plan_dict = task.plan_json or {}
+    intent_params = (plan_dict.get("intent") or {}).get("parameters") or {}
+    postconditions = dict(plan_dict.get("verification_rules") or {})
+    date_spec = resolve_task_date_filter(
+        instruction=task.instruction,
+        intent_params=intent_params if isinstance(intent_params, dict) else None,
+        steps=raw_steps,
+        postconditions=postconditions,
+    )
+    if date_spec is not None and not any(is_extraction_action(s.get("action_type")) for s in raw_steps):
+        raise ValidationFailedError(
+            f"Cannot promote task with relative date filter '{date_spec['raw']}': "
+            "plan contains no table extraction step to enforce it."
+        )
+    source_date_column: str | None = None
+    if date_spec is not None:
+        latest_ext = (
+            db.query(ExtractionResultRecord)
+            .filter(
+                ExtractionResultRecord.task_id == task.id,
+                ExtractionResultRecord.user_id == user_id,
+            )
+            .order_by(ExtractionResultRecord.extracted_at.desc())
+            .first()
+        )
+        if latest_ext and isinstance(latest_ext.metadata_json, dict):
+            df_meta = latest_ext.metadata_json.get("date_filter")
+            if isinstance(df_meta, dict) and df_meta.get("column"):
+                source_date_column = str(df_meta["column"])
+
     wf_actions = []
     for idx, s in enumerate(raw_steps):
         wf_actions.append(
@@ -259,6 +294,19 @@ def promote_verified_task_to_workflow(
         for action in wf_actions:
             action.value = replace_value(action.value)
             action.parameters = replace_value(action.parameters)
+
+    # Persist relative date filter semantics explicitly on extraction steps and postconditions
+    # AFTER parameter substitution so replay enforces the rolling window without LLM calls.
+    if date_spec is not None:
+        for action in wf_actions:
+            if is_extraction_action(action.action_type):
+                params = dict(action.parameters or {})
+                params["date_filter"] = date_spec["raw"]
+                if source_date_column and not params.get("date_column"):
+                    params["date_column"] = source_date_column
+                action.parameters = params
+        postconditions["date_filter"] = dict(date_spec)
+
     domains = allowed_domains or []
     if not domains and task.target_url:
         from urllib.parse import urlparse
@@ -275,7 +323,7 @@ def promote_verified_task_to_workflow(
             allowed_domains=domains,
             actions=wf_actions,
             parameters_schema=param_defs,
-            postconditions=(task.plan_json or {}).get("verification_rules") or {},
+            postconditions=postconditions,
         ),
         source_task_id=task.id,
     )

@@ -35,6 +35,7 @@ class Settings(BaseSettings):
 
     # Storage & Database
     database_url: str = "sqlite:///./data/z_operator.db"
+    database_url_unpooled: str = ""
     storage_dir: str = "./data/artifacts"
     browser_profiles_dir: str = "./data/browser_profiles"
 

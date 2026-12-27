@@ -2,6 +2,7 @@ services:
   - type: web
     name: z-operator-backend
     runtime: docker
+    plan: free
     dockerfilePath: ./Dockerfile
     healthCheckPath: /health
     envVars:
@@ -9,10 +10,18 @@ services:
         value: production
       - key: BROWSER_HEADLESS
         value: "true"
+      - key: BROWSER_MAX_SESSIONS
+        value: "1"
       - key: USE_LLM_FOR_CHAT
         value: "true"
       - key: ALLOWED_HOSTS
         value: 127.0.0.1,localhost
+      # Set to your hosted Postgres URLs (Neon: pooled for DATABASE_URL, direct for DATABASE_URL_UNPOOLED).
+      # Z-Operator normalizes postgres:// and postgresql:// to postgresql+psycopg://.
+      - key: DATABASE_URL
+        sync: false
+      - key: DATABASE_URL_UNPOOLED
+        sync: false
       - key: CORS_ORIGINS
         sync: false
       - key: API_KEYS
@@ -20,6 +29,8 @@ services:
       - key: GROQ_API_KEY
         sync: false
       - key: ZCRM_API_URL
+        sync: false
+      - key: ZCRM_FRONTEND_URL
         sync: false
       - key: TELEGRAM_BOT_TOKEN
         sync: false

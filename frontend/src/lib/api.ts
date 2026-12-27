@@ -1,6 +1,7 @@
 import type {
   ApprovalRequest,
   BrowserSession,
+  BrowserSessionCapacity,
   BulkBatch,
   BulkBatchItem,
   ChangePreview,
@@ -184,12 +185,65 @@ export const api = {
     enquiry_fields?: EnquiryDraft | null;
     defaulted_fields?: string[];
   }>('/api/v1/instructions/clean', { method: 'POST', body: JSON.stringify({ transcript, language, target_url }) }),
+  routeInstruction: (body: {
+    message: string;
+    has_extraction: boolean;
+    columns: string[];
+    row_count: number;
+    last_assistant_message: string;
+    source_instruction: string;
+    recent_turns?: string[];
+    team_contacts: Array<Record<string, any>>;
+  }) =>
+    request<{
+      action: 'browser_task' | 'send_email' | 'send_whatsapp' | 'send_telegram' | 'rank_table' | 'filter_table' | 'ask_clarification';
+      recipient_name: string;
+      recipient_value: string;
+      subject: string;
+      body: string;
+      date_filter?: string;
+      date_column?: string;
+      column_filters?: Record<string, string>;
+      rank_by: string;
+      rank_direction: 'asc' | 'desc';
+      rank_limit: number | null;
+      reason: string;
+    }>('/api/v1/instructions/route', { method: 'POST', body: JSON.stringify(body) }),
+  filterTableByDate: (body: {
+    columns: string[];
+    rows: Record<string, any>[];
+    date_filter: string;
+    date_column?: string;
+  }) =>
+    request<{
+      columns: string[];
+      rows: Record<string, any>[];
+      raw_row_count: number;
+      deduped_row_count: number;
+      date_filter_meta: Record<string, any>;
+    }>('/api/v1/instructions/filter-date', { method: 'POST', body: JSON.stringify(body) }),
+  filterTableRows: (body: {
+    columns: string[];
+    rows: Record<string, any>[];
+    column_filters?: Record<string, string>;
+    date_filter?: string;
+    date_column?: string;
+  }) =>
+    request<{
+      columns: string[];
+      rows: Record<string, any>[];
+      raw_row_count: number;
+      deduped_row_count: number;
+      column_filter_meta: Record<string, any>;
+      date_filter_meta: Record<string, any>;
+    }>('/api/v1/instructions/filter-rows', { method: 'POST', body: JSON.stringify(body) }),
   // Health & Auth
   health: () => request<HealthResponse>('/health'),
   validateKey: (key: string) => request<TaskResponse[]>('/api/v1/tasks?limit=1', {}, key),
 
   // Browser Sessions
   listSessions: () => request<BrowserSession[]>('/api/v1/sessions'),
+  getSessionCapacity: () => request<BrowserSessionCapacity>('/api/v1/sessions/capacity'),
   createSession: (body: { name: string; headless: boolean; persistent: boolean }) =>
     request<BrowserSession>('/api/v1/sessions', { method: 'POST', body: JSON.stringify(body) }),
   closeSession: (id: string) =>
@@ -333,6 +387,16 @@ export const api = {
 
   // Reports & Deliveries
   listReports: () => request<ReportRecord[]>('/api/v1/reports'),
+  createReport: (body: {
+    name: string;
+    file_format: 'xlsx' | 'csv';
+    rows: Record<string, any>[];
+    columns?: string[];
+    task_id?: string;
+    source_url?: string;
+    evidence_refs?: string[];
+  }) =>
+    request<ReportRecord>('/api/v1/reports', { method: 'POST', body: JSON.stringify(body) }),
   createReportFromTask: (body: { task_id: string; name: string; file_format: 'xlsx' | 'csv'; selected_columns?: string[] }) =>
     request<ReportRecord>('/api/v1/reports/from-task', { method: 'POST', body: JSON.stringify(body) }),
   listDeliveries: (channel?: string) =>

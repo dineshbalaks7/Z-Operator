@@ -7,14 +7,282 @@ from datetime import datetime
 
 from sqlalchemy.orm import Session
 
+from urllib.parse import urlparse
+
 from app.core.config import Settings
+from app.core.exceptions import ValidationFailedError
 from app.dom.targets import resolve_element_target
+from app.extraction.date_filter import extract_date_filter_from_text
 from app.llm.budget import TaskBudget
 from app.llm.gateway import LLMGateway
+from app.planner.outcomes import ambiguous_ranking_request
 from app.planner.router import route_deterministically
 from app.schemas.dom import DOMSnapshot
 from app.schemas.llm import LLMTaskRequest
-from app.schemas.plan import TaskPlan
+from app.schemas.plan import ActionStep, ActionType, IntentUnderstanding, RiskLevel, TaskPlan
+
+
+def build_zcrm_followup_date_plan(instruction: str, target_url: str | None) -> TaskPlan | None:
+    """Recover from unnecessary date-picker clarification loops on Z-CRM follow-ups.
+
+    Carries forward entity (leads/enquiries/customers) and status/priority filters from the
+    current turn and prior User turns in Conversation context, and encodes the relative date
+    filter explicitly on paginate_and_extract.parameters so backend filtering executes safely.
+    """
+    if not target_url:
+        return None
+    parsed = urlparse(target_url)
+    base = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else ""
+    if not base:
+        return None
+
+    parts = instruction.split("\n\nConversation context:", 1)
+    current_turn = parts[0].strip()
+    ctx_block = parts[1] if len(parts) > 1 else ""
+    prior_user_turns = [
+        line.split(":", 1)[1].strip()
+        for line in ctx_block.splitlines()
+        if line.strip().lower().startswith("user:")
+    ]
+
+    # Resolve date filter from current turn first; otherwise carry forward from latest User turn.
+    date_spec = None
+    try:
+        date_spec = extract_date_filter_from_text(current_turn)
+    except ValidationFailedError:
+        return None
+    if date_spec is None:
+        # Only carry forward date filters from prior User turns if current turn refers to date/created filtering.
+        if not re.search(r"\b(created|date|added|filter|of\s+those|from\s+those|narrow)\b", current_turn, re.I):
+            return None
+        for turn in reversed(prior_user_turns):
+            try:
+                candidate = extract_date_filter_from_text(turn)
+            except ValidationFailedError:
+                return None
+            if candidate is not None:
+                date_spec = candidate
+                break
+    if date_spec is None:
+        return None
+
+    combined_user = " ".join([current_turn, *reversed(prior_user_turns)])
+
+    def _detect_entity(text: str) -> str | None:
+        if re.search(r"\bleads?\b", text, re.I):
+            return "leads"
+        if re.search(r"\benquir(?:y|ies)\b", text, re.I):
+            return "enquiries"
+        if re.search(r"\bcustomers?\b", text, re.I):
+            return "customers"
+        return None
+
+    entity = _detect_entity(current_turn)
+    if not entity:
+        for turn in reversed(prior_user_turns):
+            entity = _detect_entity(turn)
+            if entity:
+                break
+    if not entity:
+        return None
+
+    def _first_match(patterns: list[tuple[str, str]], text: str) -> str | None:
+        for regex, value in patterns:
+            if re.search(regex, text, re.I):
+                return value
+        return None
+
+    lead_statuses = [
+        (r"\bnew\b", "New"),
+        (r"\bcontacted\b", "Contacted"),
+        (r"\bqualified\b", "Qualified"),
+        (r"\bconverted\b", "Converted"),
+        (r"\blost\b", "Lost"),
+    ]
+    enq_statuses = [
+        (r"\bpending\b", "Pending"),
+        (r"\bcontacted\b", "Contacted"),
+        (r"\bqualified\b", "Qualified"),
+        (r"\bconverted\b", "Converted"),
+        (r"\bclosed\b", "Closed"),
+    ]
+    priorities = [
+        (r"\burgent\b", "Urgent"),
+        (r"\bhigh\b", "High"),
+        (r"\bmedium\b", "Medium"),
+        (r"\blow\b", "Low"),
+    ]
+
+    steps: list[ActionStep] = []
+    intent_params: dict[str, object] = {"date_range": date_spec["raw"]}
+    extract_params: dict[str, object] = {"date_filter": date_spec["raw"]}
+    if re.search(r"\bcreated(?:\s+column)?\b", current_turn, re.I):
+        extract_params["date_column"] = "CREATED"
+
+    if entity == "leads":
+        steps.append(ActionStep(step_index=0, action_type=ActionType.NAVIGATE, description="Open Z-CRM Leads", target=f"{base}/leads"))
+        status_val = _first_match(lead_statuses, current_turn) or _first_match(lead_statuses, combined_user)
+        if status_val:
+            steps.append(
+                ActionStep(
+                    step_index=len(steps),
+                    action_type=ActionType.SELECT_OPTION,
+                    description=f"Filter lead status to {status_val}",
+                    target='button[aria-label="Filter lead status"]',
+                    value=status_val,
+                )
+            )
+            intent_params["status"] = status_val
+            extract_params["filter_status"] = status_val
+        steps.append(
+            ActionStep(
+                step_index=len(steps),
+                action_type=ActionType.PAGINATE_AND_EXTRACT,
+                description=f"Extract leads table ({date_spec['raw']})",
+                target='table[data-testid="leads-table"]',
+                parameters=extract_params,
+            )
+        )
+        summary = f"Show {status_val + ' ' if status_val else ''}leads from {date_spec['raw']}"
+        dest = f"{base}/leads"
+    elif entity == "enquiries":
+        steps.append(ActionStep(step_index=0, action_type=ActionType.NAVIGATE, description="Open Z-CRM Enquiries", target=f"{base}/enquiries"))
+        status_val = _first_match(enq_statuses, current_turn) or _first_match(enq_statuses, combined_user)
+        prio_val = _first_match(priorities, current_turn) or _first_match(priorities, combined_user)
+        if status_val:
+            steps.append(
+                ActionStep(
+                    step_index=len(steps),
+                    action_type=ActionType.SELECT_OPTION,
+                    description=f"Filter enquiry status to {status_val}",
+                    target="#enquiries-filter-status",
+                    value=status_val,
+                )
+            )
+            intent_params["status"] = status_val
+            extract_params["filter_status"] = status_val
+        if prio_val:
+            steps.append(
+                ActionStep(
+                    step_index=len(steps),
+                    action_type=ActionType.SELECT_OPTION,
+                    description=f"Filter enquiry priority to {prio_val}",
+                    target="#enquiries-filter-priority",
+                    value=prio_val,
+                )
+            )
+            intent_params["priority"] = prio_val
+            extract_params["filter_priority"] = prio_val
+        steps.append(
+            ActionStep(
+                step_index=len(steps),
+                action_type=ActionType.PAGINATE_AND_EXTRACT,
+                description=f"Extract enquiries table ({date_spec['raw']})",
+                target='table[data-testid="enquiries-table"]',
+                parameters=extract_params,
+            )
+        )
+        summary = f"Show enquiries from {date_spec['raw']}"
+        dest = f"{base}/enquiries"
+    else:
+        steps.append(ActionStep(step_index=0, action_type=ActionType.NAVIGATE, description="Open Z-CRM Customers", target=f"{base}/customers"))
+        steps.append(
+            ActionStep(
+                step_index=1,
+                action_type=ActionType.PAGINATE_AND_EXTRACT,
+                description=f"Extract customers table ({date_spec['raw']})",
+                target='table[data-testid="customers-table"]',
+                parameters=extract_params,
+            )
+        )
+        summary = f"Show customers from {date_spec['raw']}"
+        dest = f"{base}/customers"
+
+    return TaskPlan(
+        intent=IntentUnderstanding(
+            intent="extract_data",
+            summary=summary,
+            target_url=dest,
+            parameters=intent_params,
+            confidence=0.95,
+        ),
+        steps=steps,
+        expected_outcome=f"Filtered {entity} records for {date_spec['raw']} extracted",
+        verification_rules={"require_extraction": True},
+        planner_source="deterministic",
+    )
+
+
+def build_zcrm_followup_column_plan(instruction: str, target_url: str | None) -> TaskPlan | None:
+    """Recover when LLM asks for a missing UI filter selector on Z-CRM tables (e.g. Quotations Status).
+
+    Emits navigate + paginate_and_extract with explicit parameters={'column_filters': {...}}
+    so backend post-extraction filtering enforces exact column equality with zero browser broadening.
+    """
+    if not target_url:
+        return None
+    parsed = urlparse(target_url)
+    base = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else ""
+    if not base:
+        return None
+
+    parts = instruction.split("\n\nConversation context:", 1)
+    current_turn = parts[0].strip()
+    ctx_block = parts[1] if len(parts) > 1 else ""
+    prior_user_turns = [
+        line.split(":", 1)[1].strip()
+        for line in ctx_block.splitlines()
+        if line.strip().lower().startswith("user:")
+    ]
+
+    # Explicit "where the <Column> column equals <Value>"
+    col_filters: dict[str, str] = {}
+    eq_match = re.search(
+        r"\bwhere\s+(?:the\s+)?([A-Za-z][A-Za-z0-9 _-]{1,30}?)\s+(?:column\s+)?(?:equals|=|is)\s+['\"]?([A-Za-z0-9 _-]+?)['\"]?(?:[.!?]|$)",
+        current_turn,
+        re.I,
+    )
+    if eq_match:
+        col_filters[eq_match.group(1).strip()] = eq_match.group(2).strip()
+
+    # Quotation status shorthand ("Of those, show only the Accepted quotations")
+    is_quotations = bool(
+        re.search(r"\bquotations?\b", current_turn, re.I)
+        or any(re.search(r"\bquotations?\b", t, re.I) for t in prior_user_turns)
+    )
+    if is_quotations and not col_filters:
+        for text in [current_turn, *reversed(prior_user_turns)]:
+            sm = re.search(r"\b(draft|sent|accepted|rejected|expired|declined|approved)\b", text, re.I)
+            if sm:
+                col_filters["Status"] = sm.group(1).title()
+                break
+
+    if not col_filters or not is_quotations:
+        return None
+
+    dest = f"{base}/quotations"
+    return TaskPlan(
+        intent=IntentUnderstanding(
+            intent="extract_data",
+            summary=f"Show quotations matching {col_filters}",
+            target_url=dest,
+            parameters={"column_filters": col_filters},
+            confidence=0.95,
+        ),
+        steps=[
+            ActionStep(step_index=0, action_type=ActionType.NAVIGATE, description="Open Z-CRM Quotations", target=dest),
+            ActionStep(
+                step_index=1,
+                action_type=ActionType.PAGINATE_AND_EXTRACT,
+                description=f"Extract quotations table ({col_filters})",
+                target="table",
+                parameters={"column_filters": col_filters},
+            ),
+        ],
+        expected_outcome=f"Quotations filtered by {col_filters} extracted",
+        verification_rules={"require_extraction": True},
+        planner_source="deterministic",
+    )
 
 PLANNER_SYSTEM_PROMPT = (
     "You are Z-Operator's compact browser task planner. "
@@ -129,7 +397,14 @@ class IntentPlannerEngine:
                 "fill_form fields: #cust-name (name), #cust-email (email), #cust-phone (phone), #cust-company (company), "
                 "#cust-industry (industry), #cust-city (city), #cust-country (country); "
                 "select_option dropdown: #cust-type (company|individual); submit button: [data-testid=\"customer-save\"].\n"
-                "When creating records, use intent=\"submit_action\" and set risk_level=\"high\" on the submit step."
+                "When creating records, use intent=\"submit_action\" and set risk_level=\"high\" on the submit step.\n"
+                "RELATIVE DATE FILTERING: Z-CRM has NO built-in date-range picker UI; Z-Operator applies relative and explicit date filters "
+                "('today', 'yesterday', 'this week', 'last month', 'last N days', or explicit ranges like 'November 1-30, 2026') "
+                "deterministically server-side on the extracted Created column AFTER paginate_and_extract. NEVER ask the user to use "
+                "the search box or a custom date filter for date filtering. Emit navigate + any status/priority filter (carrying forward "
+                "prior User constraints when the user says 'of those') + paginate_and_extract with parameters={'date_filter': '<filter>'}.\n"
+                "RANKING: If the user asks for 'top N' / 'bottom N' records WITHOUT specifying a ranking criterion (e.g. 'show the top 5 leads'), "
+                "set intent.intent='clarification_needed' and ask which column to rank by (Value/Amount, Created, or Last Contacted)."
             )
 
         parts = [f"User Instruction: {instruction.strip()}"]
@@ -166,9 +441,38 @@ class IntentPlannerEngine:
             ),
         )
         plan = TaskPlan.model_validate(result.data)
+        # Never silently dump all rows when the user requested "top N" without a ranking criterion.
+        ambig = ambiguous_ranking_request(instruction)
+        if is_zcrm_target and ambig is not None and plan.intent.intent != "clarification_needed":
+            limit, entity = ambig
+            question = (
+                f"Show the top {limit} {entity} ranked by which field? "
+                "(For example: Value / Amount, Created date, or Last Contacted.)"
+            )
+            return TaskPlan(
+                intent=IntentUnderstanding(
+                    intent="clarification_needed",
+                    summary=f"Clarify ranking criterion for top {limit} {entity}",
+                    target_url=target_url,
+                    parameters={"limit": limit},
+                    missing_fields=["ranking_criterion"],
+                    clarification_question=question,
+                    confidence=0.95,
+                ),
+                steps=[],
+                expected_outcome="",
+                verification_rules={},
+                planner_source="deterministic",
+            )
         # Safety net: if the LLM unnecessarily asks for clarification on a clear Z-CRM query
         # that our deterministic router already knows how to execute, use the real plan instead.
         if is_zcrm_target and plan.intent.intent == "clarification_needed":
+            followup_plan = build_zcrm_followup_date_plan(instruction, target_url)
+            if followup_plan is not None:
+                return followup_plan
+            col_plan = build_zcrm_followup_column_plan(instruction, target_url)
+            if col_plan is not None:
+                return col_plan
             fallback = route_deterministically(
                 instruction,
                 target_url=target_url,

@@ -94,13 +94,24 @@ def _fmt_date(value: Any) -> str:
         return raw[:10]
 
 
-def _is_chat_authorized(chat_id: str, default_chat_id: str) -> bool:
+def _is_chat_authorized(chat_id: str, default_chat_id: str, session_factory: Any = None) -> bool:
     """Allow default owner chat ID plus any Team Contact with telegram_access=True."""
     cid = str(chat_id).strip()
     if not cid:
         return False
     if cid == str(default_chat_id).strip():
         return True
+    if session_factory is not None:
+        from app.api.team_contacts import is_telegram_chat_authorized
+
+        db = session_factory()
+        try:
+            return is_telegram_chat_authorized(db, cid)
+        except Exception as exc:
+            logger.warning("Failed reading team_contacts from DB for Telegram auth: %s", exc)
+            return False
+        finally:
+            db.close()
     contacts_path = Path("data/team_contacts.json")
     if contacts_path.exists():
         try:
@@ -818,7 +829,7 @@ class TelegramBotPoller:
         msg = cb.get("message") or {}
         chat_id = str((msg.get("chat") or {}).get("id", "")).strip()
         msg_id = msg.get("message_id")
-        if not _is_chat_authorized(chat_id, allowed_chat_id):
+        if not _is_chat_authorized(chat_id, allowed_chat_id, self._session_factory):
             await self._answer_callback(client, token, cb_id, "Access denied — ask admin to enable your Bot access in Team Contacts.")
             return
         await self._answer_callback(
@@ -1011,7 +1022,7 @@ class TelegramBotPoller:
                         if not msg:
                             continue
                         sender_chat_id = str((msg.get("chat") or {}).get("id", "")).strip()
-                        if not _is_chat_authorized(sender_chat_id, allowed_chat_id):
+                        if not _is_chat_authorized(sender_chat_id, allowed_chat_id, self._session_factory):
                             logger.debug("Ignoring Telegram message from unauthorized chat_id=%s", sender_chat_id)
                             continue
                         text = msg.get("text")

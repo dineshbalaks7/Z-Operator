@@ -343,6 +343,64 @@ def cancel_batch(
 
 
 # --- Module 3: Report Studio ---
+@router.post("/reports", response_model=ReportResponse, status_code=status.HTTP_201_CREATED, tags=["Report Studio (Phase 3)"])
+def create_report_direct(
+    payload: ReportCreateRequest,
+    user_id: str = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> ReportResponse:
+    from app.db.models import ExtractionResultRecord, ScreenshotEvidenceRecord, TaskRecord
+    resolved_source_url = (payload.source_url or "").strip() or None
+    resolved_evidence_refs = list(payload.evidence_refs or [])
+    if payload.task_id:
+        owner = db.get(TaskRecord, payload.task_id)
+        if not owner or owner.user_id != user_id:
+            from app.core.exceptions import AuthorizationError
+            raise AuthorizationError("Report association is unavailable to this user.")
+        ext = (
+            db.query(ExtractionResultRecord)
+            .filter(
+                ExtractionResultRecord.task_id == payload.task_id,
+                ExtractionResultRecord.user_id == user_id,
+            )
+            .order_by(ExtractionResultRecord.extracted_at.desc())
+            .first()
+        )
+        if ext:
+            if not resolved_source_url and ext.source_url:
+                resolved_source_url = ext.source_url
+            resolved_evidence_refs.append(ext.id)
+        ss_ids = [
+            row[0]
+            for row in db.query(ScreenshotEvidenceRecord.id)
+            .filter(
+                ScreenshotEvidenceRecord.task_id == payload.task_id,
+                ScreenshotEvidenceRecord.user_id == user_id,
+            )
+            .order_by(ScreenshotEvidenceRecord.created_at.asc())
+            .all()
+        ]
+        resolved_evidence_refs.extend(ss_ids)
+    resolved_evidence_refs = list(dict.fromkeys(r for r in resolved_evidence_refs if r))
+
+    rep = generate_report(
+        db,
+        user_id=user_id,
+        storage_dir=settings.storage_path,
+        name=payload.name,
+        rows=payload.rows,
+        columns=payload.columns,
+        file_format=payload.file_format,
+        source_url=resolved_source_url,
+        task_id=payload.task_id,
+        evidence_refs=resolved_evidence_refs,
+        sheets=payload.sheets or None,
+        column_formats=payload.column_formats or None,
+    )
+    return _report_to_resp(rep)
+
+
 @router.post("/reports/from-task", response_model=ReportResponse, status_code=status.HTTP_201_CREATED, tags=["Report Studio (Phase 3)"])
 def create_report_from_task(
     payload: ReportCreateFromTaskRequest,

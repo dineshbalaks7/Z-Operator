@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,20 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from app.core.security import canonical_hash, redact_obj
+
+_EMPTY_STATE_ROW_RE = re.compile(
+    r"^(?:no\s+(?:matching\s+)?(?:leads?|enquir(?:y|ies)|inquir(?:y|ies)|customers?|"
+    r"records?|results?|data|items?|entries|rows?|follow[- ]?ups?|quotations?|opportunities?)"
+    r"\s+(?:found|available|match|to display|yet)\b|no\s+data\b|nothing\s+found\b|no\s+results\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_empty_state_row(row: dict[str, Any], header_count: int) -> bool:
+    if header_count < 3:
+        return False
+    non_empty = [str(v).strip() for v in row.values() if str(v or "").strip() != ""]
+    return len(non_empty) == 1 and bool(_EMPTY_STATE_ROW_RE.match(non_empty[0]))
 
 
 def deduplicate_rows(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
@@ -37,8 +52,13 @@ def process_extracted_table(
     redact_sensitive: bool = False,
 ) -> dict[str, Any]:
     """Normalize, optionally deduplicate and redact, and verify record counts."""
-    raw_count = len(rows)
-    working_rows = [redact_obj(r, mask_contact=redact_sensitive) for r in rows]
+    effective_headers_pre = list(headers)
+    filtered_input = [
+        r for r in rows
+        if not _is_empty_state_row(r, len(effective_headers_pre) or len(r))
+    ]
+    raw_count = len(filtered_input)
+    working_rows = [redact_obj(r, mask_contact=redact_sensitive) for r in filtered_input]
     duplicates_removed = 0
     if deduplicate:
         working_rows, duplicates_removed = deduplicate_rows(working_rows)

@@ -17,7 +17,7 @@ from app.core.config import Settings, get_settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
 from app.db.migrations import run_migrations
-from app.db.session import DatabaseManager
+from app.db.session import DatabaseManager, create_db_engine
 from app.demo_crm.router import router as demo_crm_router
 from app.executor.graph import TaskExecutorService
 from app.llm.gateway import LLMGateway
@@ -39,7 +39,14 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         db_manager = DatabaseManager(cfg.database_url)
-        run_migrations(db_manager.engine)
+        if cfg.database_url_unpooled and cfg.database_url_unpooled.strip():
+            mig_engine = create_db_engine(cfg.database_url_unpooled)
+            try:
+                run_migrations(mig_engine)
+            finally:
+                mig_engine.dispose()
+        else:
+            run_migrations(db_manager.engine)
         gateway = LLMGateway(cfg, client=llm_client)
         browser_manager = BrowserSessionManager(cfg)
         executor = TaskExecutorService(

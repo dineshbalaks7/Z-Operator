@@ -20,7 +20,7 @@ from app.browser.policy import (
 )
 from app.core.events import event_bus
 from app.core.config import Settings
-from app.core.exceptions import PolicyViolationError
+from app.core.exceptions import PolicyViolationError, ValidationFailedError
 from app.core.security import canonical_hash
 from app.db.models import (
     ActionLogRecord,
@@ -33,6 +33,11 @@ from app.db.models import (
     WorkflowRecord,
 )
 from app.dom.extractor import extract_dom_snapshot
+from app.extraction.date_filter import (
+    apply_relative_date_filter,
+    is_extraction_action,
+    resolve_task_date_filter,
+)
 from app.extraction.exporter import export_records_to_excel, process_extracted_table
 from app.llm.budget import TaskBudget
 from app.llm.gateway import LLMGateway
@@ -76,6 +81,39 @@ class WorkflowReplayService:
     ) -> TaskRecord:
         wf = get_owned_workflow(db, workflow_id, user_id)
         resolved_params, substituted_actions = validate_and_substitute_params(wf, params)
+
+        # Validate workflow date filter consistency BEFORE launching a browser.
+        wf_date_spec = resolve_task_date_filter(
+            steps=substituted_actions,
+            postconditions=wf.postconditions_json or {},
+        )
+        # Fail safely on legacy promoted workflows whose source task required a relative
+        # date filter that was dropped during an earlier promotion.
+        if wf_date_spec is None and wf.source_task_id:
+            source_task = db.get(TaskRecord, wf.source_task_id)
+            if source_task is None or source_task.user_id != user_id:
+                raise ValidationFailedError("Cannot verify whether this legacy workflow lost a date filter: source task unavailable. Re-promote or configure its filter before replay.")
+            if source_task is not None and source_task.user_id == user_id:
+                src_plan = source_task.plan_json or {}
+                src_intent_params = (src_plan.get("intent") or {}).get("parameters") or {}
+                lost_date_spec = resolve_task_date_filter(
+                    instruction=source_task.instruction,
+                    intent_params=src_intent_params if isinstance(src_intent_params, dict) else None,
+                    steps=src_plan.get("steps") or [],
+                    postconditions=src_plan.get("verification_rules") or {},
+                )
+                if lost_date_spec is not None:
+                    raise ValidationFailedError(
+                        f"Workflow '{wf.name}' was promoted from a task requiring relative date filter "
+                        f"'{lost_date_spec['raw']}', which is missing from the saved workflow definition. "
+                        "Re-promote the task or add date_filter to the extraction step instead of returning unfiltered results."
+                    )
+        if wf_date_spec is not None and not any(is_extraction_action(s.get("action_type")) for s in substituted_actions):
+            raise ValidationFailedError(
+                f"Workflow '{wf.name}' requires date filter '{wf_date_spec['raw']}' "
+                "but has no table extraction step to enforce it."
+            )
+
         authorization_ref = self._validate_productivity_authorization(
             db, wf, user_id, params, batch_item_id, schedule_run_id
         )
@@ -168,6 +206,7 @@ class WorkflowReplayService:
         latest_extraction_id: str | None = None
         excel_path: str | None = None
         side_effect_started = False
+        date_filter_verified = False
 
         try:
             session = await self.browser_manager.create_or_get_session(
@@ -353,8 +392,30 @@ class WorkflowReplayService:
                         headers=result_data.get("headers", []),
                         rows=result_data.get("rows", []),
                         expected_row_count=result_data.get("expected_row_count"),
-                        deduplicate=True,
+                        deduplicate=bool((step_for_exec.parameters or {}).get("deduplicate", True)),
                     )
+                    ext_metadata: dict[str, Any] = {
+                        "pages_visited": result_data.get("pages_visited", 1),
+                        "filter_status": (step_for_exec.parameters or {}).get("filter_status"),
+                    }
+                    step_date_spec = resolve_task_date_filter(
+                        steps=[{"step_index": step_for_exec.step_index, "parameters": step_for_exec.parameters or {}}],
+                        postconditions=wf.postconditions_json or {},
+                    )
+                    if step_date_spec is not None:
+                        filtered_rows, df_meta = apply_relative_date_filter(
+                            columns=processed["columns"],
+                            rows=processed["rows"],
+                            date_filter=step_date_spec,
+                            column_hint=(step_for_exec.parameters or {}).get("date_column"),
+                            pagination_complete=result_data.get("pagination_complete"),
+                        )
+                        processed["rows"] = filtered_rows
+                        processed["deduped_row_count"] = len(filtered_rows)
+                        if processed["count_verified"]:
+                            processed["expected_row_count"] = len(filtered_rows)
+                        ext_metadata["date_filter"] = df_meta
+                        date_filter_verified = bool(df_meta.get("date_filter_verified"))
                     ext_rec = ExtractionResultRecord(
                         task_id=task.id,
                         user_id=user_id,
@@ -366,6 +427,7 @@ class WorkflowReplayService:
                         expected_row_count=processed["expected_row_count"],
                         count_verified=processed["count_verified"],
                         duplicates_removed=processed["duplicates_removed"],
+                        metadata_json=ext_metadata,
                     )
                     db.add(ext_rec)
                     db.commit()
@@ -439,6 +501,8 @@ class WorkflowReplayService:
                 checks["extraction_present"] = latest_extraction_id is not None
                 extraction = db.get(ExtractionResultRecord, latest_extraction_id) if latest_extraction_id else None
                 checks['extraction_count_verified'] = bool(extraction and extraction.count_verified)
+            if wf_date_spec is not None:
+                checks["date_filter_applied"] = date_filter_verified
             if post.get("require_excel"):
                 checks["excel_generated"] = excel_path is not None
             if post.get("require_url_contains"):

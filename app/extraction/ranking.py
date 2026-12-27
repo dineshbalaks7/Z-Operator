@@ -20,16 +20,17 @@ def amount_value(value):
         raise ValidationFailedError('Cannot rank the results: an amount is not numeric.') from exc
 
 
-def rank_amount_rows(columns, rows, limit):
+def rank_amount_rows(columns, rows, limit, *, reverse=True):
     aliases = {'amount', 'amount inr', 'value', 'estimated value', 'estimated value inr', 'value inr', 'estimated amount'}
     # Extraction adds _2, _3, ... to duplicate headers. These still represent
     # competing amount columns and must not silently select the first one.
     matches = [col for col in columns if re.sub(r'[^a-z0-9]+', ' ', re.sub(r'_\d+$', '', col.lower())).strip() in aliases]
     if len(matches) != 1:
         available = ', '.join(columns) or 'none'
-        raise ValidationFailedError('Cannot rank enquiries by amount: the table must expose one Amount or Estimated Value column (VALUE is also supported). '
+        raise ValidationFailedError('Cannot rank records by amount: the table must expose one Amount or Estimated Value column (VALUE is also supported). '
                                     f'Available columns: {available}.')
     column = matches[0]
-    ranked = sorted(rows, key=lambda row: amount_value(row.get(column, '')), reverse=True)
-    return ranked[:limit], {'sort_column': column, 'sort_order': 'desc', 'limit': limit,
+    ranked = sorted(rows, key=lambda row: amount_value(row.get(column, '')), reverse=reverse)
+    order = 'desc' if reverse else 'asc'
+    return ranked[:limit], {'sort_column': column, 'sort_order': order, 'limit': limit,
                            'source_record_count': len(rows), 'ranking_verified': True}

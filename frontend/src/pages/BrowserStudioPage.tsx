@@ -1,14 +1,50 @@
 import React, { useEffect, useState } from 'react';
 import { Globe, Plus, Trash2, RefreshCw } from 'lucide-react';
-import type { BrowserSession, TaskResponse, TaskReview } from '../types/api';
+import type { BrowserSession, BrowserSessionCapacity, TaskResponse, TaskReview } from '../types/api';
 import { api } from '../lib/api';
 import { BrowserPreviewPane } from '../components/BrowserPreviewPane';
 import { Button, EmptyState, Input, Modal, SkeletonRows, StatusBadge } from '../components/ui/Glass';
 import { useToast } from '../context/ToastContext';
 
+type SessionFilter = 'all' | 'live' | 'stale' | 'closed';
+
+function SessionRuntimeBadge({ session }: { session: BrowserSession }) {
+  if (session.runtime_state === 'live') {
+    return (
+      <span
+        title="Live Chromium context currently open in server memory"
+        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-medium bg-emerald-500/12 text-emerald-700 border border-emerald-500/25 shrink-0"
+      >
+        <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+        Live
+      </span>
+    );
+  }
+  if (session.runtime_state === 'stale') {
+    return (
+      <span
+        title="Persisted as active in the database, but no live Chromium context is running in memory (e.g. after a restart or failed launch)"
+        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-medium bg-amber-500/12 text-amber-700 border border-amber-500/25 shrink-0"
+      >
+        Stale (persisted)
+      </span>
+    );
+  }
+  if (session.runtime_state === 'closed' || session.status === 'closed') {
+    return (
+      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10.5px] font-medium bg-slate-500/10 text-slate-600 border border-slate-400/20 shrink-0">
+        Closed
+      </span>
+    );
+  }
+  return <StatusBadge status={session.status} />;
+}
+
 export function BrowserStudioPage() {
   const toast = useToast();
   const [sessions, setSessions] = useState<BrowserSession[]>([]);
+  const [capacity, setCapacity] = useState<BrowserSessionCapacity | null>(null);
+  const [sessionFilter, setSessionFilter] = useState<SessionFilter>('all');
   const [tasks, setTasks] = useState<TaskResponse[]>([]);
   const [selectedTask, setSelectedTask] = useState<TaskResponse | null>(null);
   const [review, setReview] = useState<TaskReview | null>(null);
@@ -20,9 +56,14 @@ export function BrowserStudioPage() {
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [s, t] = await Promise.all([api.listSessions(), api.listTasks(undefined, 15)]);
+      const [s, t, cap] = await Promise.all([
+        api.listSessions(),
+        api.listTasks(undefined, 15),
+        api.getSessionCapacity().catch(() => null),
+      ]);
       setSessions(s);
       setTasks(t);
+      setCapacity(cap);
       if (t.length > 0 && !selectedTask) {
         setSelectedTask(t[0]);
         setReview(await api.reviewTask(t[0].id));
@@ -58,15 +99,29 @@ export function BrowserStudioPage() {
     }
   };
 
-  const handleCloseSession = async (id: string) => {
+  const handleCloseSession = async (session: BrowserSession) => {
     try {
-      await api.closeSession(id);
-      toast.push('Session closed & persisted', 'info');
+      await api.closeSession(session.id);
+      toast.push(
+        session.runtime_state === 'stale' ? 'Stale session marked closed' : 'Session closed & persisted',
+        'info',
+      );
       await loadAll();
     } catch (err: any) {
       toast.push('Could not close session', 'error', err?.message);
     }
   };
+
+  const filteredSessions = sessions.filter((s) => {
+    if (sessionFilter === 'all') return true;
+    if (sessionFilter === 'live') return s.runtime_state === 'live';
+    if (sessionFilter === 'stale') return s.runtime_state === 'stale';
+    return s.runtime_state === 'closed' || s.status === 'closed';
+  });
+
+  const liveCount = sessions.filter((s) => s.runtime_state === 'live').length;
+  const staleCount = capacity ? capacity.stale_active_count : sessions.filter((s) => s.runtime_state === 'stale').length;
+  const closedCount = capacity ? capacity.closed_count : sessions.filter((s) => s.runtime_state === 'closed' || s.status === 'closed').length;
 
   return (
     <div className="flex-1 min-h-0 flex flex-col gap-3 overflow-hidden">
@@ -91,34 +146,86 @@ export function BrowserStudioPage() {
 
       <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-3 overflow-hidden">
         <div className="lg:col-span-4 flex flex-col gap-3 min-h-0 overflow-y-auto">
-          <div className="glass-panel rounded-2xl overflow-hidden shrink-0">
-            <div className="px-4 py-3 border-b border-[var(--border-hairline)] flex items-center justify-between">
-              <span className="heading-section text-[13px]">Active Sessions</span>
-              <span className="text-[11px] text-[var(--text-muted)] tabular-nums">{sessions.length}</span>
+          <div className="glass-panel rounded-2xl overflow-hidden shrink-0 flex flex-col max-h-[55%]">
+            <div className="px-4 py-3 border-b border-[var(--border-hairline)] space-y-2 shrink-0">
+              <div className="flex items-center justify-between gap-2">
+                <span className="heading-section text-[13px]">Browser Sessions</span>
+                <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                  {capacity
+                    ? `${capacity.total_live_sessions} / ${capacity.max_sessions} live`
+                    : `${sessions.length} persisted`}
+                </span>
+              </div>
+              {capacity ? (
+                <div className="text-[11px] text-[var(--text-muted)] flex flex-wrap gap-x-2 gap-y-0.5 tabular-nums">
+                  <span>You: {capacity.own_live_sessions} live</span>
+                  <span>· Others: {capacity.other_live_sessions} live</span>
+                  <span>· Free: {capacity.available_slots}</span>
+                  <span>· Stale DB: {capacity.stale_active_count}</span>
+                </div>
+              ) : (
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  Persisted history only — restart backend to inspect live in-memory capacity.
+                </p>
+              )}
+              <div className="flex items-center gap-1 pt-0.5">
+                {(
+                  [
+                    ['all', `All (${sessions.length})`],
+                    ['live', `Live (${liveCount})`],
+                    ['stale', `Stale (${staleCount})`],
+                    ['closed', `Closed (${closedCount})`],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setSessionFilter(key)}
+                    className={`px-2 py-0.5 rounded-md text-[10.5px] font-medium cursor-pointer transition-colors ${
+                      sessionFilter === key
+                        ? 'bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                        : 'text-[var(--text-muted)] hover:bg-[var(--surface-hover)]'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
             </div>
             {loading ? (
               <SkeletonRows count={2} />
-            ) : sessions.length === 0 ? (
+            ) : filteredSessions.length === 0 ? (
               <EmptyState
                 icon={Globe}
-                title="No browser sessions"
-                description="Launch an isolated Chromium context or run a task to create one automatically."
+                title={sessions.length === 0 ? 'No browser sessions' : `No ${sessionFilter} sessions`}
+                description={
+                  sessions.length === 0
+                    ? 'Launch an isolated Chromium context or run a task to create one automatically.'
+                    : 'Switch filters to inspect other persisted session records.'
+                }
               />
             ) : (
-              <div className="divide-y divide-[var(--border-hairline)]">
-                {sessions.map((s) => (
+              <div className="divide-y divide-[var(--border-hairline)] overflow-y-auto">
+                {filteredSessions.map((s) => (
                   <div key={s.id} className="px-4 py-3 flex items-center justify-between gap-2">
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
                         <p className="text-[13px] font-medium truncate">{s.name}</p>
-                        <StatusBadge status={s.status} />
+                        <SessionRuntimeBadge session={s} />
                       </div>
                       <p className="text-[11px] font-mono-code text-[var(--text-muted)] truncate mt-0.5">
                         {s.current_url || (s.headless ? 'Headless · persistent' : 'Headed · persistent')}
                       </p>
                     </div>
                     {s.status === 'active' && (
-                      <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => handleCloseSession(s.id)} aria-label="Close session">
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-7 w-7 shrink-0"
+                        onClick={() => handleCloseSession(s)}
+                        aria-label={s.runtime_state === 'stale' ? 'Mark stale session closed' : 'Close session'}
+                        title={s.runtime_state === 'stale' ? 'Mark stale record closed' : 'Close live session'}
+                      >
                         <Trash2 className="h-3.5 w-3.5" />
                       </Button>
                     )}

@@ -694,3 +694,15 @@ class ConversationMessageRecord(Base):
 
     conversation: Mapped["ConversationRecord"] = relationship(back_populates="messages")
 
+
+class TeamContactsRecord(Base):
+    """Per-user team contacts directory (emails, WhatsApp, Telegram chat IDs & access)."""
+
+    __tablename__ = "team_contacts"
+
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    contacts_json: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+

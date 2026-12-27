@@ -1,4 +1,4 @@
-"""Deterministic versioned SQLite migration runner."""
+"""Deterministic versioned SQLite and PostgreSQL migration runner."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from app.db.models import SchemaMigration
 from app.db.session import Base
 
 logger = get_logger("app.db.migrations")
+_PG_MIGRATION_LOCK_KEY = 784512369874512
 
 
 def _connection(target):
@@ -61,18 +62,32 @@ def _migration_004_phase3_schema(engine: Engine) -> None:
             conn.execute(text(stmt))
 
 
+def _migration_005_column_additions(dialect_name: str) -> dict[str, dict[str, str]]:
+    is_pg = dialect_name == "postgresql"
+    dt_type = "TIMESTAMP WITH TIME ZONE" if is_pg else "DATETIME"
+    empty_list = "'[]'::json" if is_pg else "'[]'"
+    empty_obj = "'{}'::json" if is_pg else "'{}'"
+    return {
+        "delivery_logs": {
+            "accepted_at": dt_type,
+            "approved_scope_hash": "VARCHAR(128)",
+            "attachment_hash": "VARCHAR(128)",
+            "provider_responses_json": f"JSON DEFAULT {empty_list}",
+            "template_json": f"JSON DEFAULT {empty_obj}",
+        },
+        "schedules": {
+            "misfire_policy": "VARCHAR(20) DEFAULT 'coalesce'",
+            "misfire_grace_seconds": "INTEGER DEFAULT 300",
+        },
+        "website_watchers": {
+            "thresholds_json": f"JSON DEFAULT {empty_list}",
+        },
+    }
+
+
 def _migration_005_productivity_safety(engine: Engine) -> None:
     Base.metadata.create_all(bind=engine)
-    additions = {
-        "delivery_logs": {
-            "accepted_at": "DATETIME", "approved_scope_hash": "VARCHAR(128)",
-            "attachment_hash": "VARCHAR(128)", "provider_responses_json": "JSON DEFAULT '[]'",
-            "template_json": "JSON DEFAULT '{}'",
-        },
-        "schedules": {"misfire_policy": "VARCHAR(20) DEFAULT 'coalesce'",
-                      "misfire_grace_seconds": "INTEGER DEFAULT 300"},
-        "website_watchers": {"thresholds_json": "JSON DEFAULT '[]'"},
-    }
+    additions = _migration_005_column_additions(engine.dialect.name)
     for table, columns in additions.items():
         existing = {c["name"] for c in inspect(engine).get_columns(table)}
         with _connection(engine) as conn:
@@ -93,6 +108,11 @@ def _migration_006_conversations(engine: Engine) -> None:
             conn.execute(text(stmt))
 
 
+def _migration_007_team_contacts(engine: Engine) -> None:
+    """Create persistent team_contacts table (replaces local data/team_contacts.json)."""
+    Base.metadata.create_all(bind=engine)
+
+
 MIGRATIONS: list[tuple[int, str, callable]] = [
     (1, "initial_schema", _migration_001_initial_schema),
     (2, "add_composite_indexes", _migration_002_add_indexes),
@@ -100,18 +120,24 @@ MIGRATIONS: list[tuple[int, str, callable]] = [
     (4, "phase3_business_productivity", _migration_004_phase3_schema),
     (5, "productivity_safety_and_runtime", _migration_005_productivity_safety),
     (6, "conversation_history_and_memory", _migration_006_conversations),
+    (7, "team_contacts_store", _migration_007_team_contacts),
 ]
 
 
 def run_migrations(engine: Engine) -> list[int]:
     """Apply all pending migrations in order. Returns list of newly applied versions."""
     applied_versions: list[int] = []
-    # Serialize SQLite startup workers and keep DDL + version records atomic.
+    # Serialize startup workers and keep DDL + version records atomic across SQLite and PostgreSQL.
     with engine.connect() as connection:
         if engine.dialect.name == 'sqlite':
             connection.exec_driver_sql('BEGIN IMMEDIATE')
         else:
             connection.begin()
+            if engine.dialect.name == 'postgresql':
+                connection.execute(
+                    text('SELECT pg_advisory_xact_lock(:key)'),
+                    {'key': _PG_MIGRATION_LOCK_KEY},
+                )
         SchemaMigration.__table__.create(bind=connection, checkfirst=True)
         existing = set(connection.execute(select(SchemaMigration.version)).scalars())
         for version, name, fn in MIGRATIONS:

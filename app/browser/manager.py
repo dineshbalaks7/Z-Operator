@@ -77,8 +77,11 @@ class BrowserSessionManager:
                 return existing
 
             if len(self._sessions) >= self.settings.browser_max_sessions:
+                own_count = sum(1 for s in self._sessions.values() if s.user_id == user_id)
+                other_count = len(self._sessions) - own_count
                 raise BrowserError(
-                    f"Maximum concurrent browser sessions ({self.settings.browser_max_sessions}) reached."
+                    f"Maximum concurrent browser sessions ({self.settings.browser_max_sessions}) reached "
+                    f"(your active sessions: {own_count}, other users: {other_count})."
                 )
 
             use_headless = self.settings.browser_headless if headless is None else headless
@@ -123,20 +126,49 @@ class BrowserSessionManager:
                 raise BrowserError(f"Failed to launch Playwright Chromium session: {exc}") from exc
 
     def find_idle_session(self, db, user_id: str, *, exclude_task_id: str | None = None) -> str | None:
-        """Reuse only this user's warm pages with no unfinished task attached."""
+        """Reuse only this user's warm pages with no actively running task attached.
+
+        Tasks paused at 'needs_clarification' do not hold a live browser step and must not
+        pin warm sessions as permanently busy.
+        """
         from app.db.models import TaskRecord
         candidates = {sid for sid, session in self._sessions.items()
                       if session.user_id == user_id and not session.page.is_closed()}
         if not candidates:
             return None
         query = db.query(TaskRecord.browser_session_id).filter(
+            TaskRecord.user_id == user_id,
             TaskRecord.browser_session_id.in_(candidates),
-            TaskRecord.status.notin_(['completed', 'failed', 'cancelled']),
+            TaskRecord.status.notin_(['completed', 'failed', 'cancelled', 'needs_clarification']),
         )
         if exclude_task_id:
             query = query.filter(TaskRecord.id != exclude_task_id)
         busy = {row[0] for row in query}
         return next((sid for sid in reversed(list(self._sessions)) if sid in candidates and sid not in busy), None)
+
+    def is_live(self, session_id: str, user_id: str) -> bool:
+        """Return True only when this user has a live in-memory page for session_id."""
+        session = self._sessions.get(session_id)
+        if session is None or session.user_id != user_id:
+            return False
+        try:
+            return not bool(session.page.is_closed())
+        except Exception:
+            return False
+
+    def capacity_snapshot(self, user_id: str) -> dict[str, int]:
+        """Report global in-memory Playwright slot usage scoped to user_id without mutating state."""
+        total_live = len(self._sessions)
+        own_live = sum(1 for s in self._sessions.values() if s.user_id == user_id)
+        other_live = total_live - own_live
+        max_sessions = self.settings.browser_max_sessions
+        return {
+            "max_sessions": max_sessions,
+            "total_live_sessions": total_live,
+            "own_live_sessions": own_live,
+            "other_live_sessions": other_live,
+            "available_slots": max(0, max_sessions - total_live),
+        }
 
     def get_session(self, session_id: str, user_id: str) -> ManagedBrowserSession:
         session = self._sessions.get(session_id)
