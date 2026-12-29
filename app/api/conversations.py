@@ -316,13 +316,54 @@ async def send_message(
     db.commit()
 
     if payload.execute_immediately:
-        from app.productivity.zcrm_direct import try_execute_zcrm_direct
-        handled = try_execute_zcrm_direct(
+        handled = False
+        from app.workflows.compiler import match_compiled_skill, try_execute_compiled_skill
+        compiled_wf = try_execute_compiled_skill(
             db,
             task=task,
             raw_api_key=raw_api_key,
             settings=settings,
         )
+        if compiled_wf is not None:
+            handled = True
+        else:
+            matched_wf = match_compiled_skill(db, user_id=user_id, message=task.instruction)
+            if matched_wf is not None:
+                from app.workflows.replay import WorkflowReplayService
+                task.plan_json = {
+                    "workflow_id": matched_wf.id,
+                    "workflow_version": matched_wf.version,
+                    "params": {},
+                    "prepared_workflow": True,
+                    "allow_self_healing": False,
+                    "redact_screenshots": False,
+                }
+                db.commit()
+                task = await WorkflowReplayService(
+                    settings=settings,
+                    browser_manager=executor.browser_manager,
+                    gateway=executor.gateway,
+                ).execute_workflow(
+                    db,
+                    workflow_id=matched_wf.id,
+                    user_id=user_id,
+                    params={},
+                    browser_session_id=task.browser_session_id,
+                    allow_self_healing=False,
+                    redact_screenshots=False,
+                    deterministic_only=True,
+                    prepared_task_id=task.id,
+                    raw_api_key="",
+                )
+                handled = True
+        if not handled:
+            from app.productivity.zcrm_direct import try_execute_zcrm_direct
+            handled = try_execute_zcrm_direct(
+                db,
+                task=task,
+                raw_api_key=raw_api_key,
+                settings=settings,
+            )
         if not handled:
             await executor.run_task(task.id)
             db.refresh(task)

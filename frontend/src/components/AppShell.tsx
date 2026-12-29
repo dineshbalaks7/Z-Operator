@@ -229,7 +229,7 @@ export function AppShell({
                   backendOnline ? 'bg-[var(--status-success)]' : 'bg-[var(--status-danger)]'
                 }`}
               />
-              <span>{backendOnline ? 'Groq · gpt-oss-20b' : 'Offline'}</span>
+              <span>{backendOnline ? 'Online' : 'Offline'}</span>
             </div>
           )}
           <div className={`flex items-center ${isCollapsed ? 'flex-col gap-1' : 'gap-0.5'}`}>

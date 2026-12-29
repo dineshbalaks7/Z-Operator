@@ -1,17 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { clsx } from 'clsx';
 import { motion, AnimatePresence } from 'framer-motion';
-import { X, ChevronDown, Check } from 'lucide-react';
+import { X, ChevronDown, Check, Loader2 } from 'lucide-react';
 
 export function Button({
   variant = 'secondary',
   size = 'md',
+  loading = false,
+  disabled,
   className,
   children,
   ...props
 }: React.ButtonHTMLAttributes<HTMLButtonElement> & {
   variant?: 'primary' | 'secondary' | 'ghost' | 'danger' | 'glass';
   size?: 'sm' | 'md' | 'icon';
+  loading?: boolean;
 }) {
   const base =
     'pressable inline-flex items-center justify-center gap-1.5 font-medium rounded-xl whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer select-none';
@@ -33,8 +36,26 @@ export function Button({
       'bg-[var(--status-danger-soft)] text-[var(--status-danger)] border border-[var(--status-danger)]/20 hover:bg-[var(--status-danger)] hover:text-white',
   };
   return (
-    <button className={clsx(base, sizes[size], variants[variant], className)} {...props}>
-      {children}
+    <button
+      className={clsx(base, sizes[size], variants[variant], className)}
+      disabled={disabled || loading}
+      aria-busy={loading || undefined}
+      {...props}
+    >
+      {loading ? (
+        <>
+          <Loader2
+            className={clsx(
+              'animate-spin shrink-0',
+              size === 'sm' ? 'h-3 w-3' : 'h-3.5 w-3.5',
+            )}
+            strokeWidth={2.2}
+          />
+          {size !== 'icon' && children}
+        </>
+      ) : (
+        children
+      )}
     </button>
   );
 }
@@ -96,11 +117,28 @@ export function EmptyState({
   );
 }
 
+export function LoadingBar({ active, className }: { active: boolean; className?: string }) {
+  if (!active) return null;
+  return (
+    <div
+      role="progressbar"
+      aria-label="Loading"
+      className={clsx('loading-bar-track pointer-events-none', className)}
+    >
+      <div className="loading-bar-indicator" />
+    </div>
+  );
+}
+
 export function SkeletonRows({ count = 4 }: { count?: number }) {
   return (
-    <div className="space-y-3 p-4">
+    <div className="space-y-3 p-4" role="status" aria-label="Loading content">
       {Array.from({ length: count }).map((_, i) => (
-        <div key={i} className="skeleton h-12 w-full rounded-xl" />
+        <div
+          key={i}
+          className="skeleton h-12 w-full rounded-xl"
+          style={{ opacity: Math.max(0.55, 1 - i * 0.08) }}
+        />
       ))}
     </div>
   );

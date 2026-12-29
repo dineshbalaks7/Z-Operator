@@ -9,7 +9,7 @@ from app.api.deps import get_browser_manager, get_db, get_gateway
 from app.api.tasks import _to_task_response
 from app.browser.manager import BrowserSessionManager
 from app.core.config import Settings, get_settings
-from app.core.security import get_current_user
+from app.core.security import get_current_user, get_raw_api_key
 from app.db.models import LocatorProposalRecord, WorkflowRecord, WorkflowVersionRecord
 from app.llm.gateway import LLMGateway
 from app.schemas.task import TaskResponse
@@ -37,19 +37,35 @@ from app.workflows.service import (
 router = APIRouter(prefix="/api/v1/workflows", tags=["Workflows (Phase 2)"])
 
 
+def _to_workflow_response(
+    wf: WorkflowRecord,
+    db: Session,
+    settings: Settings,
+) -> WorkflowResponse:
+    from app.workflows.compiler import enrich_workflow_compiler_info
+
+    resp = WorkflowResponse.model_validate(wf)
+    resp.compiler = enrich_workflow_compiler_info(db, wf, settings)
+    return resp
+
+
 @router.post("", response_model=WorkflowResponse, status_code=status.HTTP_201_CREATED)
 def create_wf(
     payload: WorkflowCreateRequest,
     user_id: str = Depends(get_current_user),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> WorkflowResponse:
-    return WorkflowResponse.model_validate(create_workflow(db, user_id=user_id, payload=payload))
+    return _to_workflow_response(
+        create_workflow(db, user_id=user_id, payload=payload), db, settings
+    )
 
 
 @router.get("", response_model=list[WorkflowResponse])
 def list_wfs(
     user_id: str = Depends(get_current_user),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> list[WorkflowResponse]:
     items = (
         db.query(WorkflowRecord)
@@ -57,7 +73,7 @@ def list_wfs(
         .order_by(WorkflowRecord.updated_at.desc())
         .all()
     )
-    return [WorkflowResponse.model_validate(i) for i in items]
+    return [_to_workflow_response(i, db, settings) for i in items]
 
 
 @router.get("/{workflow_id}", response_model=WorkflowResponse)
@@ -65,8 +81,9 @@ def get_wf(
     workflow_id: str,
     user_id: str = Depends(get_current_user),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> WorkflowResponse:
-    return WorkflowResponse.model_validate(get_owned_workflow(db, workflow_id, user_id))
+    return _to_workflow_response(get_owned_workflow(db, workflow_id, user_id), db, settings)
 
 
 @router.put("/{workflow_id}", response_model=WorkflowResponse)
@@ -75,9 +92,12 @@ def update_wf(
     payload: WorkflowUpdateRequest,
     user_id: str = Depends(get_current_user),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> WorkflowResponse:
-    return WorkflowResponse.model_validate(
-        update_workflow(db, workflow_id=workflow_id, user_id=user_id, payload=payload)
+    return _to_workflow_response(
+        update_workflow(db, workflow_id=workflow_id, user_id=user_id, payload=payload),
+        db,
+        settings,
     )
 
 
@@ -86,9 +106,10 @@ def duplicate_wf(
     workflow_id: str,
     user_id: str = Depends(get_current_user),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> WorkflowResponse:
-    return WorkflowResponse.model_validate(
-        duplicate_workflow(db, workflow_id=workflow_id, user_id=user_id)
+    return _to_workflow_response(
+        duplicate_workflow(db, workflow_id=workflow_id, user_id=user_id), db, settings
     )
 
 
@@ -137,11 +158,42 @@ def promote_task(
     parameterize_inputs: bool = Query(default=False),
     user_id: str = Depends(get_current_user),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> WorkflowResponse:
     wf = promote_verified_task_to_workflow(
         db, task_id=task_id, user_id=user_id, name=name, description=description, parameterize_inputs=parameterize_inputs
     )
-    return WorkflowResponse.model_validate(wf)
+    return _to_workflow_response(wf, db, settings)
+
+
+@router.post("/{workflow_id}/upgrade-to-api", response_model=WorkflowResponse)
+def upgrade_wf_to_api(
+    workflow_id: str,
+    user_id: str = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> WorkflowResponse:
+    from app.workflows.compiler import upgrade_workflow_to_api
+
+    wf, _ = upgrade_workflow_to_api(
+        db, workflow_id=workflow_id, user_id=user_id, settings=settings
+    )
+    return _to_workflow_response(wf, db, settings)
+
+
+@router.post("/{workflow_id}/repair-date-filter", response_model=WorkflowResponse)
+def repair_wf_date_filter(
+    workflow_id: str,
+    user_id: str = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> WorkflowResponse:
+    from app.workflows.compiler import repair_workflow_date_filter
+
+    wf = repair_workflow_date_filter(
+        db, workflow_id=workflow_id, user_id=user_id, settings=settings
+    )
+    return _to_workflow_response(wf, db, settings)
 
 
 @router.post("/{workflow_id}/execute", response_model=TaskResponse)
@@ -149,6 +201,7 @@ async def execute_wf(
     workflow_id: str,
     payload: WorkflowExecuteRequest,
     user_id: str = Depends(get_current_user),
+    raw_api_key: str = Depends(get_raw_api_key),
     db: Session = Depends(get_db),
     browser_manager: BrowserSessionManager = Depends(get_browser_manager),
     gateway: LLMGateway = Depends(get_gateway),
@@ -166,6 +219,7 @@ async def execute_wf(
         allow_self_healing=payload.allow_self_healing,
         redact_screenshots=payload.redact_screenshots,
         prepare_only=payload.prepare_only,
+        raw_api_key=raw_api_key,
     )
     return _to_task_response(task, db, settings)
 

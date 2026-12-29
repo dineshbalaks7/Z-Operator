@@ -1192,6 +1192,10 @@ class TelegramBotPoller:
             await self._send_latest_report(client, token, chat_id, user_id)
             return
 
+        # Fast-path read-only Z-CRM queries straight from the pre-loaded cache (0 LLM tokens, 0 Chromium)!
+        if await self._try_answer_from_cache(client, token, chat_id, raw):
+            return
+
         # Custom free-form instruction → run through Z-Operator's browser/planner executor
         await self._send_html(client, token, chat_id, f"⏳ Running custom task: <i>{_esc(raw, 120)}</i>")
 
@@ -1233,11 +1237,11 @@ class TelegramBotPoller:
                 await self._send_html(client, token, chat_id, "Task finished, but could not load result.")
                 return
 
-            if task.status == "waiting_clarification" and task.clarification_question:
+            if task.status in {"needs_clarification", "waiting_clarification"} and task.clarification_question:
                 await self._send_html(client, token, chat_id, _esc(task.clarification_question, 500))
                 return
 
-            if task.status == "waiting_approval":
+            if task.status in {"awaiting_approval", "waiting_approval"}:
                 await self._send_html(
                     client,
                     token,
@@ -1288,6 +1292,155 @@ class TelegramBotPoller:
             await self._send_html(client, token, chat_id, f"✅ Done! Status: <code>{_esc(task.status)}</code>", reply_markup=MAIN_INLINE_MENU)
         finally:
             db.close()
+
+    async def _try_answer_from_cache(
+        self,
+        client: httpx.AsyncClient,
+        token: str,
+        chat_id: str,
+        raw: str,
+    ) -> bool:
+        """Answer safe read-only Z-CRM free-text queries straight from memory (0 tokens, 0 browser)."""
+        from app.core.exceptions import ValidationFailedError
+        from app.extraction.column_filter import apply_column_filters
+        from app.extraction.date_filter import apply_relative_date_filter
+        from app.extraction.proof_receipt import build_proof_receipt
+        from app.productivity.zcrm_direct import (
+            _format_entity_rows,
+            _rank_rows,
+            parse_zcrm_read_query,
+        )
+
+        spec = parse_zcrm_read_query(raw, target_url=None, settings=self._settings)
+        if spec is None:
+            return False
+        if spec.clarification_question:
+            await self._send_html(client, token, chat_id, _esc(spec.clarification_question, 500))
+            return True
+
+        if not self._cache:
+            await self._refresh_cache(client)
+        cache_key = "followups" if spec.entity == "follow_ups" else spec.entity
+        items = list(self._cache.get(cache_key) or [])
+        if not items and not self._cache:
+            return False
+
+        # Filter in memory identically to Z-CRM REST endpoints.
+        if spec.status and spec.entity in ("leads", "enquiries", "quotations"):
+            items = [i for i in items if str(i.get("status") or "").lower() == spec.status.lower()]
+        if spec.priority and spec.entity in ("leads", "enquiries", "customers"):
+            items = [i for i in items if str(i.get("priority") or "").lower() == spec.priority.lower()]
+        if spec.stage and spec.entity == "opportunities":
+            items = [i for i in items if str(i.get("stage") or "").lower() == spec.stage.lower()]
+        if spec.bucket and spec.entity == "follow_ups":
+            now_utc = datetime.now(timezone.utc)
+            if spec.bucket == "overdue":
+                overdue_items = []
+                for f in items:
+                    if str(f.get("status") or "") != "Upcoming" or not f.get("due_at"):
+                        continue
+                    try:
+                        due_dt = datetime.fromisoformat(str(f["due_at"]).replace("Z", "+00:00"))
+                        if due_dt.tzinfo is None:
+                            due_dt = due_dt.replace(tzinfo=timezone.utc)
+                        if due_dt < now_utc:
+                            overdue_items.append(f)
+                    except ValueError:
+                        continue
+                items = overdue_items
+            else:
+                items = [i for i in items if str(i.get("status") or "").lower() == spec.bucket.lower()]
+        if spec.search_q:
+            q_low = spec.search_q.lower()
+            items = [i for i in items if any(q_low in str(v or "").lower() for v in i.values())]
+
+        cols, rows = _format_entity_rows(spec.entity, items)
+        meta: dict[str, Any] = {"entity": spec.entity, "execution_mode": "telegram_instant_cache"}
+        if spec.status:
+            meta["status_filter"] = spec.status
+        if spec.priority:
+            meta["priority_filter"] = spec.priority
+        if spec.stage:
+            meta["stage_filter"] = spec.stage
+        if spec.bucket:
+            meta["bucket_filter"] = spec.bucket
+        if spec.search_q:
+            meta["search_q"] = spec.search_q
+
+        try:
+            if spec.date_filter:
+                rows, df_meta = apply_relative_date_filter(
+                    columns=cols,
+                    rows=rows,
+                    date_filter=spec.date_filter,
+                    column_hint=spec.date_column,
+                    pagination_complete=True,
+                )
+                meta["date_filter"] = df_meta
+            if spec.column_filters:
+                rows, cf_meta = apply_column_filters(
+                    columns=cols,
+                    rows=rows,
+                    filters=spec.column_filters,
+                    pagination_complete=True,
+                )
+                meta["column_filter"] = cf_meta
+            if spec.rank_limit is not None:
+                rows, rk_meta = _rank_rows(spec.entity, cols, rows, spec.rank_limit, spec.rank_reverse)
+                meta.update(rk_meta)
+        except ValidationFailedError as exc:
+            await self._send_html(client, token, chat_id, f"⚠️ {_esc(exc.message, 300)}")
+            return True
+
+        receipt = build_proof_receipt(
+            source_url=f"{self._zcrm_base()}/api/{spec.entity.replace('_', '-')}",
+            columns=cols,
+            rows=rows,
+            raw_row_count=len(items),
+            deduped_row_count=len(rows),
+            count_verified=True,
+            execution_mode="telegram_instant_cache",
+            metadata=meta,
+        )
+
+        title = spec.entity.replace("_", " ").title()
+        filters_desc = "; ".join(receipt.get("filters_applied") or [])
+        header = f"<b>⚡ {title} ({len(rows)})</b>"
+        if filters_desc:
+            header += f"\n<i>Filter: {_esc(filters_desc, 140)}</i>"
+
+        lines = [header, ""]
+        if not rows:
+            lines.append("No matching records found.")
+        else:
+            for idx, r in enumerate(rows[:8], start=1):
+                parts = [_esc(r.get(c), 30) for c in cols[1:4] if r.get(c) not in (None, "", "—")]
+                if not parts:
+                    parts = [_esc(r.get(c), 30) for c in cols[:3] if r.get(c) not in (None, "", "—")]
+                val_col = next((c for c in ("VALUE", "TOTAL", "CREATED", "DUE") if r.get(c) not in (None, "", "—")), None)
+                tail = f" · <code>{_esc(r[val_col], 20)}</code>" if val_col else ""
+                lines.append(f"<b>{idx}.</b> " + " · ".join(parts) + tail)
+            if len(rows) > 8:
+                lines.append(f"\n<i>+ {len(rows) - 8} more (see attached Excel).</i>")
+
+        lines.append(
+            f"\n<i>⚡ 0 LLM tokens · 100% deterministic · Proof {_esc(receipt['receipt_id'])}</i>"
+        )
+        await self._send_html(client, token, chat_id, "\n".join(lines), reply_markup=MAIN_INLINE_MENU)
+
+        if rows:
+            stamp = datetime.now().strftime("%Y%m%d_%H%M")
+            excel_bytes = _build_excel_bytes(title, rows, [(c, c) for c in cols])
+            fname = f"{spec.entity}_{stamp}.xlsx"
+            await self._send_document_bytes(
+                client,
+                token,
+                chat_id,
+                fname,
+                excel_bytes,
+                f"📄 {title} ({len(rows)} rows) · Proof {receipt['receipt_id']} · 0 LLM tokens",
+            )
+        return True
 
     async def _run_loop(self, token: str, allowed_chat_id: str) -> None:
         base = f"https://api.telegram.org/bot{token}"

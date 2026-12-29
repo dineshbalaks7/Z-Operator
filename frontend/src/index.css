@@ -53,7 +53,8 @@
   --shadow-floating: 0 18px 48px -12px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.05);
   --shadow-subtle: 0 1px 2px rgba(15, 23, 42, 0.05);
 
-  --scrollbar-thumb: rgba(15, 23, 42, 0.22);
+  --scrollbar-thumb: rgba(71, 85, 105, 0.58);
+  --scrollbar-thumb-hover: rgba(51, 65, 85, 0.82);
   --scrollbar-track: transparent;
 }
 
@@ -102,7 +103,8 @@
   --shadow-floating: 0 24px 64px -16px rgba(0, 0, 0, 0.72), 0 1px 0 rgba(255, 255, 255, 0.07) inset;
   --shadow-subtle: 0 1px 2px rgba(0, 0, 0, 0.4);
 
-  --scrollbar-thumb: rgba(255, 255, 255, 0.22);
+  --scrollbar-thumb: rgba(148, 163, 184, 0.55);
+  --scrollbar-thumb-hover: rgba(203, 213, 225, 0.78);
   --scrollbar-track: transparent;
 }
 
@@ -130,8 +132,54 @@ body {
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
   transition: background-color 220ms var(--ease-out), color 220ms var(--ease-out);
-  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
-  scrollbar-width: thin;
+}
+
+/* Sleek, arrow-free floating capsule scrollbars (light, dark, and high contrast) */
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+*::-webkit-scrollbar-track {
+  background: var(--scrollbar-track);
+  margin: 4px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+  border-radius: 9999px;
+  border: 3px solid transparent;
+  background-clip: content-box;
+  min-height: 36px;
+  min-width: 36px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
+  border-width: 2px;
+}
+
+*::-webkit-scrollbar-thumb:active {
+  background-color: var(--scrollbar-thumb-hover);
+  border-width: 2px;
+}
+
+*::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* Standard scrollbar styling for browsers without ::-webkit-scrollbar (e.g., Firefox) */
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  }
 }
 
 .font-mono-code {
@@ -196,10 +244,16 @@ body {
   :root {
     --border-hairline: rgba(15, 23, 42, 0.28);
     --border-strong: rgba(15, 23, 42, 0.45);
+    --scrollbar-thumb: #0f172a;
+    --scrollbar-thumb-hover: #000000;
+    --scrollbar-track: #f1f5f9;
   }
   :root[data-theme='dark'] {
     --border-hairline: rgba(255, 255, 255, 0.30);
     --border-strong: rgba(255, 255, 255, 0.50);
+    --scrollbar-thumb: #f8fafc;
+    --scrollbar-thumb-hover: #ffffff;
+    --scrollbar-track: #0f172a;
   }
 }
 
@@ -261,22 +315,66 @@ select:focus-visible {
   color: var(--text-muted);
 }
 
-/* Skeleton shimmer */
+/* Compositor-only skeleton shimmer, progress bar, and spinner */
 @keyframes zop-shimmer {
-  0% { background-position: -200% 0; }
-  100% { background-position: 200% 0; }
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(100%); }
 }
 
 .skeleton {
+  position: relative;
+  overflow: hidden;
+  background: var(--surface-subtle);
+  border-radius: 8px;
+}
+
+.skeleton::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
   background: linear-gradient(
     90deg,
-    var(--surface-subtle) 25%,
-    var(--surface-hover) 50%,
-    var(--surface-subtle) 75%
+    transparent 0%,
+    var(--surface-hover) 45%,
+    var(--specular-edge) 50%,
+    var(--surface-hover) 55%,
+    transparent 100%
   );
-  background-size: 200% 100%;
-  animation: zop-shimmer 1.4s ease-in-out infinite;
-  border-radius: 8px;
+  opacity: 0.72;
+  animation: zop-shimmer 1.35s cubic-bezier(0.23, 1, 0.32, 1) infinite;
+}
+
+:root[data-theme='dark'] .skeleton::after {
+  opacity: 0.55;
+}
+
+@keyframes zop-indeterminate {
+  0% { transform: translateX(-100%) scaleX(0.35); }
+  50% { transform: translateX(35%) scaleX(0.6); }
+  100% { transform: translateX(220%) scaleX(0.35); }
+}
+
+.loading-bar-track {
+  position: relative;
+  height: 2px;
+  width: 100%;
+  overflow: hidden;
+  background: transparent;
+}
+
+.loading-bar-indicator {
+  height: 100%;
+  width: 45%;
+  border-radius: 9999px;
+  background: linear-gradient(90deg, transparent, var(--accent-btn), var(--accent), transparent);
+  transform-origin: left center;
+  animation: zop-indeterminate 1.25s cubic-bezier(0.23, 1, 0.32, 1) infinite;
+}
+
+@keyframes zop-fade-pulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.9; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -289,7 +387,16 @@ select:focus-visible {
   .hover-lift:hover {
     transform: none !important;
   }
-  .skeleton {
-    animation: none;
+  .skeleton::after {
+    transform: none;
+    animation: zop-fade-pulse 1.8s linear infinite;
+  }
+  .loading-bar-indicator {
+    width: 100%;
+    transform: none;
+    animation: zop-fade-pulse 1.8s linear infinite;
+  }
+  .animate-spin {
+    animation: zop-fade-pulse 1.4s linear infinite !important;
   }
 }

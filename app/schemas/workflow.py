@@ -81,6 +81,7 @@ class WorkflowResponse(BaseModel):
     last_run_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
+    compiler: dict[str, Any] | None = None
 
     model_config = {"from_attributes": True}
 

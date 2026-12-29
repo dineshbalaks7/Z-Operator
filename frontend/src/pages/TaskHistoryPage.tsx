@@ -2,7 +2,8 @@ import React, { useEffect, useState } from 'react';
 import { History, Download, Zap, Eye } from 'lucide-react';
 import type { ExecutionReplay, TaskResponse, TaskReview } from '../types/api';
 import { api, downloadAuthenticatedBlob } from '../lib/api';
-import { Button, Drawer, EmptyState, Select, SkeletonRows, StatusBadge } from '../components/ui/Glass';
+import { SavingsBadge } from '../components/SavingsBadge';
+import { Button, Drawer, EmptyState, LoadingBar, Select, SkeletonRows, StatusBadge } from '../components/ui/Glass';
 import { useToast } from '../context/ToastContext';
 
 export function TaskHistoryPage() {
@@ -10,6 +11,9 @@ export function TaskHistoryPage() {
   const [tasks, setTasks] = useState<TaskResponse[]>([]);
   const [statusFilter, setStatusFilter] = useState('');
   const [loading, setLoading] = useState(true);
+  const [reviewLoading, setReviewLoading] = useState(false);
+  const [reviewTaskId, setReviewTaskId] = useState<string | null>(null);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [review, setReview] = useState<TaskReview | null>(null);
   const [replay, setReplay] = useState<ExecutionReplay | null>(null);
 
@@ -29,12 +33,19 @@ export function TaskHistoryPage() {
   }, [statusFilter]);
 
   const openTask = async (t: TaskResponse) => {
+    setReviewTaskId(t.id);
+    setReviewLoading(true);
+    setReview(null);
+    setReplay(null);
     try {
       const [rev, rep] = await Promise.all([api.reviewTask(t.id), api.replayEvidence(t.id)]);
       setReview(rev);
       setReplay(rep);
     } catch (err: any) {
       toast.push('Failed to load task review', 'error', err?.message);
+      setReviewTaskId(null);
+    } finally {
+      setReviewLoading(false);
     }
   };
 
@@ -57,7 +68,8 @@ export function TaskHistoryPage() {
       </div>
 
       <div className="flex-1 min-h-0 glass-panel rounded-2xl overflow-y-auto">
-        {loading ? (
+        <LoadingBar active={loading && tasks.length > 0} />
+        {loading && tasks.length === 0 ? (
           <SkeletonRows count={5} />
         ) : tasks.length === 0 ? (
           <EmptyState
@@ -89,7 +101,12 @@ export function TaskHistoryPage() {
                         {t.llm_usage.calls_used === 0 && <Zap className="h-3 w-3 text-[var(--status-success)]" />}
                       </span>
                     </td>
-                    <td className="px-4 py-3 tabular-nums text-[var(--text-secondary)]">{t.llm_usage.tokens_used.toLocaleString()}</td>
+                    <td className="px-4 py-3 tabular-nums text-[var(--text-secondary)]">
+                      <div className="flex flex-col gap-1 items-start">
+                        <span>{t.llm_usage.tokens_used.toLocaleString()}</span>
+                        {t.plan_json?.savings && <SavingsBadge savings={t.plan_json.savings} compact />}
+                      </div>
+                    </td>
                     <td className="px-4 py-3 text-[var(--text-muted)] whitespace-nowrap">{new Date(t.created_at).toLocaleString()}</td>
                     <td className="px-4 py-3 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1">
@@ -98,15 +115,25 @@ export function TaskHistoryPage() {
                             variant="ghost"
                             size="icon"
                             className="h-7 w-7"
-                            onClick={() => downloadAuthenticatedBlob(t.excel_download_url!, `report_${t.id.slice(0, 8)}.xlsx`)}
+                            loading={downloadingId === t.id}
+                            onClick={async () => {
+                              setDownloadingId(t.id);
+                              try {
+                                await downloadAuthenticatedBlob(t.excel_download_url!, `report_${t.id.slice(0, 8)}.xlsx`);
+                              } catch (err: any) {
+                                toast.push('Download failed', 'error', err?.message);
+                              } finally {
+                                setDownloadingId(null);
+                              }
+                            }}
                             title="Download Excel"
                             aria-label="Download Excel"
                           >
                             <Download className="h-3.5 w-3.5" />
                           </Button>
                         )}
-                        <Button variant="secondary" size="sm" onClick={() => openTask(t)}>
-                          <Eye className="h-3 w-3" /> Review
+                        <Button variant="secondary" size="sm" loading={reviewLoading && reviewTaskId === t.id} onClick={() => openTask(t)}>
+                          {!(reviewLoading && reviewTaskId === t.id) && <Eye className="h-3 w-3" />} Review
                         </Button>
                       </div>
                     </td>
@@ -119,15 +146,18 @@ export function TaskHistoryPage() {
       </div>
 
       <Drawer
-        open={Boolean(review)}
+        open={Boolean(reviewTaskId)}
         onClose={() => {
+          setReviewTaskId(null);
           setReview(null);
           setReplay(null);
         }}
         title="Execution Review & Replay"
-        subtitle={review ? `${review.task.id.slice(0, 12)} · Historical replay (re_executed: false)` : ''}
+        subtitle={reviewTaskId ? `${reviewTaskId.slice(0, 12)} · Historical replay (re_executed: false)` : ''}
       >
-        {review && (
+        {reviewLoading && !review ? (
+          <SkeletonRows count={4} />
+        ) : review && (
           <div className="space-y-5">
             <div className="surface-card rounded-xl p-3.5 space-y-1.5">
               <div className="flex items-center justify-between">
@@ -135,6 +165,11 @@ export function TaskHistoryPage() {
                 <StatusBadge status={review.task.status} />
               </div>
               <p className="text-[13px] text-[var(--text-primary)]">{review.task.instruction}</p>
+              {review.task.plan_json?.savings && (
+                <div className="pt-1">
+                  <SavingsBadge savings={review.task.plan_json.savings} />
+                </div>
+              )}
             </div>
 
             {replay && replay.timeline.length > 0 && (

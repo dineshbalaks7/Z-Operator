@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { ShieldCheck, Check, X, Send } from 'lucide-react';
 import type { ApprovalRequest, ChangePreview, DeliveryRecord } from '../types/api';
 import { api } from '../lib/api';
-import { Button, EmptyState, StatusBadge } from '../components/ui/Glass';
+import { Button, EmptyState, LoadingBar, SkeletonRows, StatusBadge } from '../components/ui/Glass';
 import { useToast } from '../context/ToastContext';
 
 export function ApprovalInboxPage({ onChanged }: { onChanged?: () => void }) {
@@ -10,8 +10,11 @@ export function ApprovalInboxPage({ onChanged }: { onChanged?: () => void }) {
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
   const [previews, setPreviews] = useState<ChangePreview[]>([]);
   const [deliveries, setDeliveries] = useState<DeliveryRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [busyActionId, setBusyActionId] = useState<string | null>(null);
 
   const load = async () => {
+    setLoading(true);
     try {
       const [a, p, d] = await Promise.all([
         api.listApprovals('pending'),
@@ -24,6 +27,8 @@ export function ApprovalInboxPage({ onChanged }: { onChanged?: () => void }) {
       onChanged?.();
     } catch (err: any) {
       toast.push('Failed to load approvals', 'error', err?.message);
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -32,22 +37,28 @@ export function ApprovalInboxPage({ onChanged }: { onChanged?: () => void }) {
   }, []);
 
   const handleActionApprove = async (a: ApprovalRequest) => {
+    setBusyActionId(a.id);
     try {
       await api.approveAction(a.id, { expected_action_hash: a.action_hash }, true);
       toast.push('Action approved & resumed', 'success');
       await load();
     } catch (err: any) {
       toast.push('Approval failed', 'error', err?.message);
+    } finally {
+      setBusyActionId(null);
     }
   };
 
   const handleActionReject = async (a: ApprovalRequest) => {
+    setBusyActionId(a.id);
     try {
       await api.rejectAction(a.id, { expected_action_hash: a.action_hash });
       toast.push('Action rejected', 'info');
       await load();
     } catch (err: any) {
       toast.push('Rejection failed', 'error', err?.message);
+    } finally {
+      setBusyActionId(null);
     }
   };
 
@@ -99,7 +110,12 @@ export function ApprovalInboxPage({ onChanged }: { onChanged?: () => void }) {
       </div>
 
       <div className="flex-1 min-h-0 overflow-y-auto space-y-3">
-        {empty ? (
+        <LoadingBar active={loading && !empty} />
+        {loading && empty ? (
+          <div className="glass-panel rounded-2xl p-4">
+            <SkeletonRows count={4} />
+          </div>
+        ) : empty ? (
           <div className="glass-panel rounded-2xl p-6">
             <EmptyState
               icon={ShieldCheck}
@@ -125,10 +141,10 @@ export function ApprovalInboxPage({ onChanged }: { onChanged?: () => void }) {
                       action_hash: {a.action_hash}
                     </p>
                     <div className="flex gap-2">
-                      <Button variant="primary" size="sm" onClick={() => handleActionApprove(a)}>
-                        <Check className="h-3.5 w-3.5" /> Approve &amp; Resume
+                      <Button variant="primary" size="sm" loading={busyActionId === a.id} onClick={() => handleActionApprove(a)}>
+                        {busyActionId !== a.id && <Check className="h-3.5 w-3.5" />} Approve &amp; Resume
                       </Button>
-                      <Button variant="danger" size="sm" onClick={() => handleActionReject(a)}>
+                      <Button variant="danger" size="sm" disabled={busyActionId === a.id} onClick={() => handleActionReject(a)}>
                         <X className="h-3.5 w-3.5" /> Reject
                       </Button>
                     </div>
@@ -151,10 +167,10 @@ export function ApprovalInboxPage({ onChanged }: { onChanged?: () => void }) {
                     {d.subject && <p className="text-[12.5px] font-medium">{d.subject}</p>}
                     <p className="text-[12px] text-[var(--text-muted)]">{d.body_preview}</p>
                     <div className="flex gap-2">
-                      <Button variant="primary" size="sm" onClick={() => handleDeliveryApproveAndSend(d)}>
-                        <Send className="h-3.5 w-3.5" /> Approve &amp; Send
+                      <Button variant="primary" size="sm" loading={sendingId === d.id} onClick={() => handleDeliveryApproveAndSend(d)}>
+                        {sendingId !== d.id && <Send className="h-3.5 w-3.5" />} {sendingId === d.id ? 'Sending…' : 'Approve & Send'}
                       </Button>
-                      <Button variant="danger" size="sm" onClick={() => handleDeliveryReject(d)}>
+                      <Button variant="danger" size="sm" disabled={sendingId === d.id} onClick={() => handleDeliveryReject(d)}>
                         <X className="h-3.5 w-3.5" /> Reject
                       </Button>
                     </div>

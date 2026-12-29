@@ -5,6 +5,8 @@ import type {
   BulkBatch,
   BulkBatchItem,
   ChangePreview,
+  CompilerSummary,
+  CompileSuggestion,
   ConversationDetail,
   ConversationSummary,
   ConversationTurnResponse,
@@ -15,6 +17,7 @@ import type {
   LLMStats,
   LLMUsageLog,
   LocatorProposal,
+  MatchSkillResponse,
   NotificationItem,
   RecoveryStats,
   ReportRecord,
@@ -336,6 +339,26 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ params, allow_self_healing: allowSelfHealing, prepare_only: prepareOnly }),
     }),
+  upgradeWorkflowToApi: (id: string) =>
+    request<Workflow>(`/api/v1/workflows/${id}/upgrade-to-api`, { method: 'POST' }),
+  repairWorkflowDateFilter: (id: string) =>
+    request<Workflow>(`/api/v1/workflows/${id}/repair-date-filter`, { method: 'POST' }),
+
+  // Cost-to-Zero Compiler
+  getCompilerSuggestions: (minRepeats = 2, limit = 10) =>
+    request<CompileSuggestion[]>(`/api/v1/compiler/suggestions?min_repeats=${minRepeats}&limit=${limit}`),
+  getCompilerSummary: (minRepeats = 2) =>
+    request<CompilerSummary>(`/api/v1/compiler/summary?min_repeats=${minRepeats}`),
+  compileSkill: (body: { task_id: string; name?: string; upgrade_to_api?: boolean; trigger_phrases?: string[] }) =>
+    request<Workflow>('/api/v1/compiler/compile', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  matchCompiledSkill: (message: string) =>
+    request<MatchSkillResponse>('/api/v1/compiler/match', {
+      method: 'POST',
+      body: JSON.stringify({ message }),
+    }),
 
   // Teach Mode
   listRecordings: () => request<TeachRecording[]>('/api/v1/teach/recordings'),
@@ -443,12 +466,24 @@ export const api = {
     request<ScheduleRecord>(`/api/v1/schedules/${id}/resume`, { method: 'POST' }),
   cancelSchedule: (id: string) =>
     request<void>(`/api/v1/schedules/${id}`, { method: 'DELETE' }),
+  runScheduleNow: (id: string) =>
+    request<{
+      schedule_id: string;
+      run_id: string;
+      task_id: string;
+      status: string;
+      llm_tokens_used: number;
+      savings?: any;
+      error_message?: string | null;
+    }>(`/api/v1/schedules/${id}/run-now`, { method: 'POST' }),
   scheduleHistory: (id: string) => request<any[]>(`/api/v1/schedules/${id}/history`),
 
   // Watchers & Notifications
   listWatchers: () => request<WatcherRecord[]>('/api/v1/watchers'),
   createWatcher: (body: Record<string, any>) =>
     request<WatcherRecord>('/api/v1/watchers', { method: 'POST', body: JSON.stringify(body) }),
+  updateWatcher: (id: string, body: Record<string, any>) =>
+    request<WatcherRecord>(`/api/v1/watchers/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
   pauseWatcher: (id: string) =>
     request<WatcherRecord>(`/api/v1/watchers/${id}/pause`, { method: 'POST' }),
   resumeWatcher: (id: string) =>

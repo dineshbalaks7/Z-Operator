@@ -2,12 +2,17 @@ import React, { useEffect, useState } from 'react';
 import { CircleDot, Pause, Play, Square, Save, Plus, ShieldCheck } from 'lucide-react';
 import type { TeachRecording } from '../types/api';
 import { api } from '../lib/api';
-import { Button, EmptyState, Input, Select, StatusBadge } from '../components/ui/Glass';
+import { Button, EmptyState, Input, Select, SkeletonRows, StatusBadge } from '../components/ui/Glass';
 import { useToast } from '../context/ToastContext';
 
 export function TeachModePage({ onWorkflowSaved }: { onWorkflowSaved?: () => void }) {
   const toast = useToast();
   const [recordings, setRecordings] = useState<TeachRecording[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [starting, setStarting] = useState(false);
+  const [recordingStep, setRecordingStep] = useState(false);
+  const [controlling, setControlling] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
   const [active, setActive] = useState<TeachRecording | null>(null);
   const [name, setName] = useState('CRM Filter Workflow');
   const [startUrl, setStartUrl] = useState('http://127.0.0.1:8000/demo-crm/enquiries');
@@ -18,6 +23,7 @@ export function TeachModePage({ onWorkflowSaved }: { onWorkflowSaved?: () => voi
   const [evValue, setEvValue] = useState('Pending');
 
   const load = async () => {
+    setLoading(true);
     try {
       const list = await api.listRecordings();
       setRecordings(list);
@@ -27,6 +33,8 @@ export function TeachModePage({ onWorkflowSaved }: { onWorkflowSaved?: () => voi
       }
     } catch {
       // silent
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -35,6 +43,7 @@ export function TeachModePage({ onWorkflowSaved }: { onWorkflowSaved?: () => voi
   }, []);
 
   const handleStart = async () => {
+    setStarting(true);
     try {
       const rec = await api.startRecording({ name: name.trim() || 'Recording', start_url: startUrl.trim() || undefined });
       setActive(rec);
@@ -42,11 +51,14 @@ export function TeachModePage({ onWorkflowSaved }: { onWorkflowSaved?: () => voi
       await load();
     } catch (err: any) {
       toast.push('Failed to start recording', 'error', err?.message);
+    } finally {
+      setStarting(false);
     }
   };
 
   const handleAddEvent = async () => {
     if (!active) return;
+    setRecordingStep(true);
     try {
       const updated = await api.appendRecordingEvent(active.id, {
         event_type: evType,
@@ -61,11 +73,14 @@ export function TeachModePage({ onWorkflowSaved }: { onWorkflowSaved?: () => voi
       toast.push('Step recorded', 'success');
     } catch (err: any) {
       toast.push('Could not record step', 'error', err?.message);
+    } finally {
+      setRecordingStep(false);
     }
   };
 
   const handleControl = async (action: 'pause' | 'resume' | 'stop') => {
     if (!active) return;
+    setControlling(action);
     try {
       const fn = action === 'pause' ? api.pauseRecording : action === 'resume' ? api.resumeRecording : api.stopRecording;
       const updated = await fn(active.id);
@@ -74,11 +89,14 @@ export function TeachModePage({ onWorkflowSaved }: { onWorkflowSaved?: () => voi
       await load();
     } catch (err: any) {
       toast.push('Control failed', 'error', err?.message);
+    } finally {
+      setControlling(null);
     }
   };
 
   const handleSave = async () => {
     if (!active) return;
+    setSaving(true);
     try {
       const wf = await api.saveRecording(active.id, {
         name: active.name,
@@ -90,6 +108,8 @@ export function TeachModePage({ onWorkflowSaved }: { onWorkflowSaved?: () => voi
       await load();
     } catch (err: any) {
       toast.push('Save failed', 'error', err?.message);
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -114,9 +134,9 @@ export function TeachModePage({ onWorkflowSaved }: { onWorkflowSaved?: () => voi
             <p className="heading-section text-[13px]">Start New Demonstration</p>
             <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="Recording name" />
             <Input value={startUrl} onChange={(e) => setStartUrl(e.target.value)} placeholder="Start URL" />
-            <Button variant="primary" size="sm" onClick={handleStart} className="w-full">
-              <CircleDot className="h-3.5 w-3.5" />
-              Start Recording
+            <Button variant="primary" size="sm" loading={starting} onClick={handleStart} className="w-full">
+              {!starting && <CircleDot className="h-3.5 w-3.5" />}
+              {starting ? 'Starting…' : 'Start Recording'}
             </Button>
           </div>
 
@@ -128,22 +148,22 @@ export function TeachModePage({ onWorkflowSaved }: { onWorkflowSaved?: () => voi
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {active.status === 'recording' && (
-                  <Button variant="secondary" size="sm" onClick={() => handleControl('pause')}>
-                    <Pause className="h-3 w-3" /> Pause
+                  <Button variant="secondary" size="sm" loading={controlling === 'pause'} disabled={Boolean(controlling)} onClick={() => handleControl('pause')}>
+                    {controlling !== 'pause' && <Pause className="h-3 w-3" />} Pause
                   </Button>
                 )}
                 {active.status === 'paused' && (
-                  <Button variant="secondary" size="sm" onClick={() => handleControl('resume')}>
-                    <Play className="h-3 w-3" /> Resume
+                  <Button variant="secondary" size="sm" loading={controlling === 'resume'} disabled={Boolean(controlling)} onClick={() => handleControl('resume')}>
+                    {controlling !== 'resume' && <Play className="h-3 w-3" />} Resume
                   </Button>
                 )}
                 {['recording', 'paused'].includes(active.status) && (
-                  <Button variant="danger" size="sm" onClick={() => handleControl('stop')}>
-                    <Square className="h-3 w-3" /> Stop
+                  <Button variant="danger" size="sm" loading={controlling === 'stop'} disabled={Boolean(controlling)} onClick={() => handleControl('stop')}>
+                    {controlling !== 'stop' && <Square className="h-3 w-3" />} Stop
                   </Button>
                 )}
-                <Button variant="primary" size="sm" onClick={handleSave}>
-                  <Save className="h-3 w-3" /> Save Workflow
+                <Button variant="primary" size="sm" loading={saving} onClick={handleSave}>
+                  {!saving && <Save className="h-3 w-3" />} {saving ? 'Saving…' : 'Save Workflow'}
                 </Button>
               </div>
 
@@ -163,8 +183,8 @@ export function TeachModePage({ onWorkflowSaved }: { onWorkflowSaved?: () => voi
                   {(evType === 'select' || evType === 'input') && (
                     <Input value={evValue} onChange={(e) => setEvValue(e.target.value)} placeholder="Value" />
                   )}
-                  <Button variant="secondary" size="sm" onClick={handleAddEvent} className="w-full">
-                    <Plus className="h-3.5 w-3.5" /> Record Step
+                  <Button variant="secondary" size="sm" loading={recordingStep} onClick={handleAddEvent} className="w-full">
+                    {!recordingStep && <Plus className="h-3.5 w-3.5" />} {recordingStep ? 'Recording…' : 'Record Step'}
                   </Button>
                 </div>
               )}
@@ -176,7 +196,9 @@ export function TeachModePage({ onWorkflowSaved }: { onWorkflowSaved?: () => voi
               <span className="heading-section text-[13px]">Saved Recordings</span>
             </div>
             <div className="flex-1 overflow-y-auto divide-y divide-[var(--border-hairline)]">
-              {recordings.length === 0 ? (
+              {loading && recordings.length === 0 ? (
+                <SkeletonRows count={2} />
+              ) : recordings.length === 0 ? (
                 <p className="text-[12px] text-[var(--text-muted)] p-4 text-center">No recordings yet.</p>
               ) : (
                 recordings.map((r) => (

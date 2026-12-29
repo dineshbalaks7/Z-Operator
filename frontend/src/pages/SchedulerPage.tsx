@@ -1,13 +1,16 @@
 import React, { useEffect, useState } from 'react';
-import { CalendarClock, Plus, Pause, Play, Trash2, History } from 'lucide-react';
+import { CalendarClock, Plus, Pause, Play, Trash2, History, Zap } from 'lucide-react';
 import type { ScheduleRecord, Workflow } from '../types/api';
 import { api } from '../lib/api';
-import { Button, Drawer, EmptyState, Input, Modal, Select, StatusBadge } from '../components/ui/Glass';
+import { Button, Drawer, EmptyState, Input, LoadingBar, Modal, Select, SkeletonRows, StatusBadge } from '../components/ui/Glass';
 import { useToast } from '../context/ToastContext';
 
 export function SchedulerPage({ workflows }: { workflows: Workflow[] }) {
   const toast = useToast();
   const [schedules, setSchedules] = useState<ScheduleRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [creating, setCreating] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [name, setName] = useState('Hourly CRM Check');
   const [wfId, setWfId] = useState(workflows[0]?.id || '');
@@ -27,14 +30,18 @@ export function SchedulerPage({ workflows }: { workflows: Workflow[] }) {
   })();
 
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
   const [historyTitle, setHistoryTitle] = useState('');
   const [historyItems, setHistoryItems] = useState<any[]>([]);
 
   const load = async () => {
+    setLoading(true);
     try {
       setSchedules(await api.listSchedules());
     } catch (err: any) {
       toast.push('Failed to load schedules', 'error', err?.message);
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -44,6 +51,7 @@ export function SchedulerPage({ workflows }: { workflows: Workflow[] }) {
 
   const handleCreate = async () => {
     if (!wfId) return;
+    setCreating(true);
     try {
       await api.createSchedule({
         workflow_id: wfId,
@@ -68,16 +76,51 @@ export function SchedulerPage({ workflows }: { workflows: Workflow[] }) {
       await load();
     } catch (err: any) {
       toast.push('Could not create schedule', 'error', err?.message);
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const runScheduleNow = async (s: ScheduleRecord) => {
+    setBusyId(s.id);
+    try {
+      const res = await api.runScheduleNow(s.id);
+      const detail = res.savings?.label || `${res.llm_tokens_used} LLM tokens used.`;
+      toast.push(
+        `Schedule run ${res.status}`,
+        res.status === 'completed' ? 'success' : 'error',
+        res.error_message || detail,
+      );
+      await load();
+    } catch (err: any) {
+      toast.push('Schedule run failed', 'error', err?.message);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const runScheduleAction = async (id: string, fn: () => Promise<unknown>) => {
+    setBusyId(id);
+    try {
+      await fn();
+      await load();
+    } catch (err: any) {
+      toast.push('Schedule action failed', 'error', err?.message);
+    } finally {
+      setBusyId(null);
     }
   };
 
   const openHistory = async (s: ScheduleRecord) => {
     setHistoryTitle(s.name);
     setHistoryOpen(true);
+    setHistoryLoading(true);
     try {
       setHistoryItems(await api.scheduleHistory(s.id));
     } catch {
       setHistoryItems([]);
+    } finally {
+      setHistoryLoading(false);
     }
   };
 
@@ -97,7 +140,10 @@ export function SchedulerPage({ workflows }: { workflows: Workflow[] }) {
       </div>
 
       <div className="flex-1 min-h-0 glass-panel rounded-2xl overflow-y-auto">
-        {schedules.length === 0 ? (
+        <LoadingBar active={loading && schedules.length > 0} />
+        {loading && schedules.length === 0 ? (
+          <SkeletonRows count={3} />
+        ) : schedules.filter((s) => s.status !== 'cancelled').length === 0 ? (
           <EmptyState
             icon={CalendarClock}
             title="No schedules configured"
@@ -105,25 +151,38 @@ export function SchedulerPage({ workflows }: { workflows: Workflow[] }) {
           />
         ) : (
           <div className="divide-y divide-[var(--border-hairline)]">
-            {schedules.map((s) => (
+            {schedules.filter((s) => s.status !== 'cancelled').map((s) => {
+              const wf = workflows.find((w) => w.id === s.workflow_id);
+              const isDirectApi = wf?.compiler?.mode === 'zcrm_direct_api';
+              return (
               <div key={s.id} className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <p className="text-[13.5px] font-medium truncate">{s.name}</p>
                     <StatusBadge status={s.status} />
+                    {isDirectApi && (
+                      <span className="inline-flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25">
+                        <Zap className="h-2.5 w-2.5" /> Direct API · 0 tok
+                      </span>
+                    )}
                   </div>
                   <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 tabular-nums">
+                    {wf ? `${wf.name} · ` : ''}
                     {s.schedule_type} · {s.timezone} · Next:{' '}
                     {s.next_run_at ? new Date(s.next_run_at).toLocaleString() : '—'}
+                    {s.last_run_at ? ` · Last: ${new Date(s.last_run_at).toLocaleTimeString()}` : ''}
                   </p>
                 </div>
                 <div className="flex items-center gap-1">
+                  <Button variant="primary" size="sm" loading={busyId === s.id} onClick={() => runScheduleNow(s)}>
+                    {busyId !== s.id && <Play className="h-3 w-3" />} {busyId === s.id ? 'Running…' : 'Run Now'}
+                  </Button>
                   {s.status === 'active' ? (
-                    <Button variant="secondary" size="sm" onClick={() => api.pauseSchedule(s.id).then(load)}>
+                    <Button variant="secondary" size="sm" disabled={busyId === s.id} onClick={() => runScheduleAction(s.id, () => api.pauseSchedule(s.id))}>
                       <Pause className="h-3 w-3" /> Pause
                     </Button>
                   ) : s.status === 'paused' ? (
-                    <Button variant="secondary" size="sm" onClick={() => api.resumeSchedule(s.id).then(load)}>
+                    <Button variant="secondary" size="sm" disabled={busyId === s.id} onClick={() => runScheduleAction(s.id, () => api.resumeSchedule(s.id))}>
                       <Play className="h-3 w-3" /> Resume
                     </Button>
                   ) : null}
@@ -134,14 +193,16 @@ export function SchedulerPage({ workflows }: { workflows: Workflow[] }) {
                     variant="ghost"
                     size="icon"
                     className="h-8 w-8 text-[var(--status-danger)]"
-                    onClick={() => api.cancelSchedule(s.id).then(load)}
+                    disabled={busyId === s.id}
+                    onClick={() => runScheduleAction(s.id, () => api.cancelSchedule(s.id))}
                     aria-label="Cancel schedule"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </Button>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
@@ -219,14 +280,18 @@ export function SchedulerPage({ workflows }: { workflows: Workflow[] }) {
             Authorise recurring execution (required for high-risk workflows)
           </label>
           <div className="flex justify-end gap-2 pt-2">
-            <Button variant="secondary" onClick={() => setCreateOpen(false)}>Cancel</Button>
-            <Button variant="primary" onClick={handleCreate} disabled={!wfId}>Create Schedule</Button>
+            <Button variant="secondary" disabled={creating} onClick={() => setCreateOpen(false)}>Cancel</Button>
+            <Button variant="primary" loading={creating} onClick={handleCreate} disabled={!wfId}>
+              {creating ? 'Creating…' : 'Create Schedule'}
+            </Button>
           </div>
         </div>
       </Modal>
 
       <Drawer open={historyOpen} onClose={() => setHistoryOpen(false)} title={`History · ${historyTitle}`}>
-        {historyItems.length === 0 ? (
+        {historyLoading ? (
+          <SkeletonRows count={3} />
+        ) : historyItems.length === 0 ? (
           <p className="text-[12.5px] text-[var(--text-muted)]">No occurrences executed yet.</p>
         ) : (
           <div className="space-y-2">

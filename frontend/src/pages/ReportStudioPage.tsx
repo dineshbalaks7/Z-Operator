@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { FileSpreadsheet, Download, Send, Plus } from 'lucide-react';
 import type { DeliveryRecord, ReportRecord, TaskResponse } from '../types/api';
 import { api, downloadAuthenticatedBlob } from '../lib/api';
-import { Button, EmptyState, Input, Modal, Select, StatusBadge, Textarea } from '../components/ui/Glass';
+import { Button, EmptyState, Input, LoadingBar, Modal, Select, SkeletonRows, StatusBadge, Textarea } from '../components/ui/Glass';
 import { useToast } from '../context/ToastContext';
 
 export function ReportStudioPage() {
@@ -10,6 +10,10 @@ export function ReportStudioPage() {
   const [reports, setReports] = useState<ReportRecord[]>([]);
   const [deliveries, setDeliveries] = useState<DeliveryRecord[]>([]);
   const [tasks, setTasks] = useState<TaskResponse[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [generating, setGenerating] = useState(false);
+  const [delivering, setDelivering] = useState(false);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [taskId, setTaskId] = useState('');
   const [repName, setRepName] = useState('Pending Enquiries Report');
@@ -22,6 +26,7 @@ export function ReportStudioPage() {
   const [body, setBody] = useState('Attached is the latest verified report from Z-Operator.');
 
   const load = async () => {
+    setLoading(true);
     try {
       const [r, d, t] = await Promise.all([api.listReports(), api.listDeliveries(), api.listTasks('completed', 30, true)]);
       setReports(r);
@@ -30,6 +35,8 @@ export function ReportStudioPage() {
       setTaskId(current => t.some(task => task.id === current) ? current : t[0]?.id || '');
     } catch (err: any) {
       toast.push('Failed to load reports', 'error', err?.message);
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -39,6 +46,7 @@ export function ReportStudioPage() {
 
   const handleGenerate = async () => {
     if (!taskId) return;
+    setGenerating(true);
     try {
       await api.createReportFromTask({ task_id: taskId, name: repName.trim() || 'Report', file_format: fmt });
       toast.push('Report generated', 'success', 'Zero LLM calls used.');
@@ -46,11 +54,14 @@ export function ReportStudioPage() {
       await load();
     } catch (err: any) {
       toast.push('Report generation failed', 'error', err?.message);
+    } finally {
+      setGenerating(false);
     }
   };
 
   const handlePreviewDelivery = async () => {
     if (!sendReport) return;
+    setDelivering(true);
     if (channel === 'telegram') {
       try {
         const res = await api.sendTelegramReport({
@@ -65,9 +76,14 @@ export function ReportStudioPage() {
       } catch (err: any) {
         toast.push('Telegram send failed', 'error', err?.message);
         return;
+      } finally {
+        setDelivering(false);
       }
     }
-    if (!recipients.trim()) return;
+    if (!recipients.trim()) {
+      setDelivering(false);
+      return;
+    }
     try {
       await api.previewDelivery({
         channel,
@@ -83,6 +99,8 @@ export function ReportStudioPage() {
       await load();
     } catch (err: any) {
       toast.push('Delivery preview failed', 'error', err?.message);
+    } finally {
+      setDelivering(false);
     }
   };
   const sourceTask = tasks.find(task => task.id === taskId);
@@ -108,11 +126,14 @@ export function ReportStudioPage() {
 
       <div className="flex-1 min-h-0 overflow-y-auto space-y-3">
         <div className="glass-panel rounded-2xl overflow-hidden">
+          <LoadingBar active={loading && reports.length > 0} />
           <div className="px-4 py-3 border-b border-[var(--border-hairline)] flex items-center justify-between">
             <span className="heading-section text-[13px]">Generated Reports</span>
             <span className="text-[11px] text-[var(--text-muted)] tabular-nums">{reports.length}</span>
           </div>
-          {reports.length === 0 ? (
+          {loading && reports.length === 0 ? (
+            <SkeletonRows count={3} />
+          ) : reports.length === 0 ? (
             <EmptyState
               icon={FileSpreadsheet}
               title="No reports yet"
@@ -141,11 +162,19 @@ export function ReportStudioPage() {
                     <Button
                       variant="primary"
                       size="sm"
-                      onClick={() =>
-                        downloadAuthenticatedBlob(rep.download_url, `${rep.name.replace(/\s+/g, '_')}.${rep.file_format}`)
-                      }
+                      loading={downloadingId === rep.id}
+                      onClick={async () => {
+                        setDownloadingId(rep.id);
+                        try {
+                          await downloadAuthenticatedBlob(rep.download_url, `${rep.name.replace(/\s+/g, '_')}.${rep.file_format}`);
+                        } catch (err: any) {
+                          toast.push('Download failed', 'error', err?.message);
+                        } finally {
+                          setDownloadingId(null);
+                        }
+                      }}
                     >
-                      <Download className="h-3 w-3" /> Download
+                      {downloadingId !== rep.id && <Download className="h-3 w-3" />} Download
                     </Button>
                   </div>
                 </div>
@@ -158,7 +187,9 @@ export function ReportStudioPage() {
           <div className="px-4 py-3 border-b border-[var(--border-hairline)]">
             <span className="heading-section text-[13px]">Delivery History</span>
           </div>
-          {deliveries.length === 0 ? (
+          {loading && deliveries.length === 0 ? (
+            <SkeletonRows count={2} />
+          ) : deliveries.length === 0 ? (
             <p className="text-[12.5px] text-[var(--text-muted)] p-5 text-center">No deliveries recorded yet.</p>
           ) : (
             <div className="overflow-x-auto">
@@ -217,8 +248,10 @@ export function ReportStudioPage() {
             </Select>
           </div>
           <div className="flex justify-end gap-2 pt-2">
-            <Button variant="secondary" onClick={() => setCreateOpen(false)}>Cancel</Button>
-            <Button variant="primary" onClick={handleGenerate} disabled={!taskId}>Generate</Button>
+            <Button variant="secondary" disabled={generating} onClick={() => setCreateOpen(false)}>Cancel</Button>
+            <Button variant="primary" loading={generating} onClick={handleGenerate} disabled={!taskId}>
+              {generating ? 'Generating…' : 'Generate'}
+            </Button>
           </div>
         </div>
       </Modal>
@@ -264,9 +297,15 @@ export function ReportStudioPage() {
             <Textarea rows={3} value={body} onChange={(e) => setBody(e.target.value)} />
           </div>
           <div className="flex justify-end gap-2 pt-2">
-            <Button variant="secondary" onClick={() => setSendReport(null)}>Cancel</Button>
-            <Button variant="primary" onClick={handlePreviewDelivery}>
-              {channel === 'telegram' ? 'Send to Telegram' : 'Queue Preview'}
+            <Button variant="secondary" disabled={delivering} onClick={() => setSendReport(null)}>Cancel</Button>
+            <Button variant="primary" loading={delivering} onClick={handlePreviewDelivery}>
+              {delivering
+                ? channel === 'telegram'
+                  ? 'Sending…'
+                  : 'Queuing…'
+                : channel === 'telegram'
+                  ? 'Send to Telegram'
+                  : 'Queue Preview'}
             </Button>
           </div>
         </div>

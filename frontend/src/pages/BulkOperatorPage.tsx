@@ -14,12 +14,13 @@ export function BulkOperatorPage({ workflows }: { workflows: Workflow[] }) {
   const [batchSize, setBatchSize] = useState(25);
   const [batch, setBatch] = useState<BulkBatch | null>(null);
   const [items, setItems] = useState<BulkBatchItem[]>([]);
-  const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<'upload' | 'preview' | 'approve' | 'execute' | 'cancel' | null>(null);
+  const busy = busyAction !== null;
 
   const handleFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    setBusy(true);
+    setBusyAction('upload');
     try {
       const rec = await api.uploadSpreadsheet(file, {
         workflow_id: workflowId || undefined,
@@ -31,7 +32,7 @@ export function BulkOperatorPage({ workflows }: { workflows: Workflow[] }) {
     } catch (err: any) {
       toast.push('Upload failed', 'error', err?.message);
     } finally {
-      setBusy(false);
+      setBusyAction(null);
       e.target.value = '';
     }
   };
@@ -41,7 +42,7 @@ export function BulkOperatorPage({ workflows }: { workflows: Workflow[] }) {
       toast.push('Select an uploaded file and workflow', 'info');
       return;
     }
-    setBusy(true);
+    setBusyAction('preview');
     try {
       const b = await api.createBatch({
         upload_id: upload.id,
@@ -56,24 +57,27 @@ export function BulkOperatorPage({ workflows }: { workflows: Workflow[] }) {
     } catch (err: any) {
       toast.push('Could not create batch', 'error', err?.message);
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
   const handleApprove = async () => {
     if (!batch) return;
+    setBusyAction('approve');
     try {
       const b = await api.approveBatch(batch.id, batch.scope_hash);
       setBatch(b);
       toast.push('Batch scope approved', 'success');
     } catch (err: any) {
       toast.push('Approval failed', 'error', err?.message);
+    } finally {
+      setBusyAction(null);
     }
   };
 
   const handleExecute = async () => {
     if (!batch) return;
-    setBusy(true);
+    setBusyAction('execute');
     try {
       const b = await api.executeBatch(batch.id);
       setBatch(b);
@@ -82,12 +86,13 @@ export function BulkOperatorPage({ workflows }: { workflows: Workflow[] }) {
     } catch (err: any) {
       toast.push('Batch execution failed', 'error', err?.message);
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
   const handleCancel = async () => {
     if (!batch) return;
+    setBusyAction('cancel');
     try {
       const b = await api.cancelBatch(batch.id);
       setBatch(b);
@@ -95,6 +100,8 @@ export function BulkOperatorPage({ workflows }: { workflows: Workflow[] }) {
       toast.push('Batch cancelled', 'info');
     } catch (err: any) {
       toast.push('Cancel failed', 'error', err?.message);
+    } finally {
+      setBusyAction(null);
     }
   };
 
@@ -109,9 +116,9 @@ export function BulkOperatorPage({ workflows }: { workflows: Workflow[] }) {
         </div>
         <div className="flex items-center gap-2">
           <input ref={fileRef} type="file" accept=".xlsx,.csv" onChange={handleFile} className="hidden" />
-          <Button variant="primary" size="sm" onClick={() => fileRef.current?.click()} disabled={busy}>
-            <Upload className="h-3.5 w-3.5" />
-            Upload Excel / CSV
+          <Button variant="primary" size="sm" loading={busyAction === 'upload'} onClick={() => fileRef.current?.click()} disabled={busy}>
+            {busyAction !== 'upload' && <Upload className="h-3.5 w-3.5" />}
+            {busyAction === 'upload' ? 'Validating…' : 'Upload Excel / CSV'}
           </Button>
         </div>
       </div>
@@ -165,8 +172,8 @@ export function BulkOperatorPage({ workflows }: { workflows: Workflow[] }) {
                 <label className="text-[12px] font-medium text-[var(--text-secondary)]">Batch Size</label>
                 <Input type="number" min={1} max={500} value={batchSize} onChange={(e) => setBatchSize(Number(e.target.value) || 25)} />
               </div>
-              <Button variant="primary" onClick={handlePreviewBatch} disabled={busy || !workflowId}>
-                Create Batch Preview
+              <Button variant="primary" loading={busyAction === 'preview'} onClick={handlePreviewBatch} disabled={busy || !workflowId}>
+                {busyAction === 'preview' ? 'Creating…' : 'Create Batch Preview'}
               </Button>
             </div>
 
@@ -179,8 +186,8 @@ export function BulkOperatorPage({ workflows }: { workflows: Workflow[] }) {
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
                     {batch.approval_status !== 'approved' ? (
-                      <Button variant="primary" size="sm" onClick={handleApprove}>
-                        <ShieldCheck className="h-3.5 w-3.5" /> Approve Scope
+                      <Button variant="primary" size="sm" loading={busyAction === 'approve'} disabled={busy} onClick={handleApprove}>
+                        {busyAction !== 'approve' && <ShieldCheck className="h-3.5 w-3.5" />} Approve Scope
                       </Button>
                     ) : (
                       <span className="inline-flex items-center gap-1 text-[11px] text-[var(--status-success)] px-2">
@@ -189,11 +196,11 @@ export function BulkOperatorPage({ workflows }: { workflows: Workflow[] }) {
                     )}
                     {batch.approval_status === 'approved' && !['completed', 'completed_with_errors', 'cancelled'].includes(batch.status) && (
                       <>
-                        <Button variant="primary" size="sm" onClick={handleExecute} disabled={busy}>
-                          <Play className="h-3.5 w-3.5" /> Execute Batch
+                        <Button variant="primary" size="sm" loading={busyAction === 'execute'} disabled={busy} onClick={handleExecute}>
+                          {busyAction !== 'execute' && <Play className="h-3.5 w-3.5" />} {busyAction === 'execute' ? 'Executing…' : 'Execute Batch'}
                         </Button>
-                        <Button variant="danger" size="sm" onClick={handleCancel}>
-                          <Square className="h-3 w-3" /> Cancel
+                        <Button variant="danger" size="sm" loading={busyAction === 'cancel'} disabled={busy} onClick={handleCancel}>
+                          {busyAction !== 'cancel' && <Square className="h-3 w-3" />} Cancel
                         </Button>
                       </>
                     )}

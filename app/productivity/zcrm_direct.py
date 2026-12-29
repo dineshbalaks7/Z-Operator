@@ -150,6 +150,8 @@ def _is_zcrm_host(url: str | None, settings: Settings) -> bool:
             h = (urlsplit(candidate).hostname or "").lower()
             if h:
                 allowed.add(h)
+                if h in {"127.0.0.1", "localhost"}:
+                    allowed.update({"127.0.0.1", "localhost"})
     return host in allowed
 
 
@@ -676,6 +678,13 @@ def try_execute_zcrm_direct(
     db.add(ext)
 
     duration_ms = int((extracted_at - t0).total_seconds() * 1000)
+    from app.workflows.compiler import build_savings_payload
+    savings = build_savings_payload(
+        mode="zcrm_direct_api",
+        actual_llm_calls=0,
+        actual_tokens=0,
+        actual_duration_ms=float(duration_ms),
+    )
     db.add(
         ActionLogRecord(
             task_id=task.id,
@@ -722,6 +731,8 @@ def try_execute_zcrm_direct(
     task.current_node = "finalize"
     task.started_at = task.started_at or t0
     task.completed_at = extracted_at
+    task.llm_calls_used = 0
+    task.llm_tokens_used = 0
     task.plan_json = {
         "planner_source": "zcrm_direct",
         "intent": {"intent": "extract_data", "entity": spec.entity},
@@ -733,6 +744,7 @@ def try_execute_zcrm_direct(
                 "description": f"Fetch {spec.entity} directly from Z-CRM API using your authenticated key",
             }
         ],
+        "savings": savings,
     }
     task.verification_json = {
         "verified": all(checks.values()),

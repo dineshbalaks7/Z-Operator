@@ -15,7 +15,7 @@ from app.browser.manager import BrowserSessionManager
 from app.core.config import Settings, get_settings
 from app.core.exceptions import AuthorizationError, NotFoundError, ValidationFailedError, PolicyViolationError
 from app.core.events import event_bus
-from app.core.security import get_current_user
+from app.core.security import get_current_user, get_raw_api_key
 from app.db.models import (
     BulkBatchItemRecord,
     BulkBatchRecord,
@@ -901,6 +901,80 @@ def read_schedule(schedule_id: str, user_id: str = Depends(get_current_user), db
     return ScheduleResponse.model_validate(get_owned_schedule(db, schedule_id, user_id))
 
 
+@router.post('/schedules/{schedule_id}/run-now', tags=['Scheduler (Phase 3)'])
+async def run_schedule_now(
+    schedule_id: str,
+    user_id: str = Depends(get_current_user),
+    raw_api_key: str = Depends(get_raw_api_key),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    browser_manager: BrowserSessionManager = Depends(get_browser_manager),
+    gateway: LLMGateway = Depends(get_gateway),
+):
+    from datetime import datetime, timezone
+    from app.db.models import ScheduleRunRecord
+    from app.productivity.safety import validated_params
+
+    schedule = get_owned_schedule(db, schedule_id, user_id)
+    if schedule.status == 'cancelled':
+        raise PolicyViolationError('Cancelled schedules cannot be executed.')
+    if schedule.is_running:
+        raise PolicyViolationError('This schedule is already running.')
+    wf = get_owned_workflow(db, schedule.workflow_id, user_id)
+    validated_params(wf, schedule.params_json or {})
+
+    now = datetime.now(timezone.utc)
+    occ_key = f"manual:{now.isoformat()}"
+    run = ScheduleRunRecord(
+        schedule_id=schedule.id,
+        user_id=user_id,
+        occurrence_key=occ_key,
+        status='running',
+        started_at=now,
+    )
+    schedule.is_running = True
+    schedule.last_run_at = now
+    schedule.last_run_key = occ_key
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+
+    try:
+        task = await run_saved_workflow(
+            db,
+            settings=settings,
+            browser_manager=browser_manager,
+            gateway=gateway,
+            workflow_id=wf.id,
+            user_id=user_id,
+            params=schedule.params_json or {},
+            raw_api_key=raw_api_key,
+        )
+        run.status = task.status
+        run.task_id = task.id
+        run.error_message = task.error_message
+        run.finished_at = datetime.now(timezone.utc)
+        schedule.is_running = False
+        db.commit()
+        savings = (task.plan_json or {}).get('savings')
+        return {
+            'schedule_id': schedule.id,
+            'run_id': run.id,
+            'task_id': task.id,
+            'status': task.status,
+            'llm_tokens_used': int(task.llm_tokens_used or 0),
+            'savings': savings,
+            'error_message': task.error_message,
+        }
+    except Exception as exc:
+        run.status = 'failed'
+        run.error_message = str(exc)
+        run.finished_at = datetime.now(timezone.utc)
+        schedule.is_running = False
+        db.commit()
+        raise
+
+
 @router.put('/schedules/{schedule_id}', response_model=ScheduleResponse, tags=['Scheduler (Phase 3)'])
 def replace_schedule(schedule_id: str, payload: ScheduleCreateRequest,
                       user_id: str = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -968,10 +1042,13 @@ def delete_watcher(watcher_id: str, user_id: str = Depends(get_current_user), db
 
 @router.post('/watchers/{watcher_id}/run', tags=['Website Watcher (Phase 3)'])
 async def run_watcher(watcher_id: str, payload: WorkflowValidateParamsRequest,
-                      user_id: str = Depends(get_current_user), db: Session = Depends(get_db),
+                      user_id: str = Depends(get_current_user),
+                      raw_api_key: str = Depends(get_raw_api_key),
+                      db: Session = Depends(get_db),
                       settings: Settings = Depends(get_settings),
                       browser_manager: BrowserSessionManager = Depends(get_browser_manager),
                       gateway: LLMGateway = Depends(get_gateway)):
+    from app.extraction.date_filter import is_extraction_action
     from app.productivity.safety import needs_authorization, validated_params
     record = _owned_watcher(db, watcher_id, user_id)
     if record.status != 'active' or not record.workflow_id:
@@ -980,9 +1057,31 @@ async def run_watcher(watcher_id: str, payload: WorkflowValidateParamsRequest,
     validated_params(wf, payload.params)
     if needs_authorization(wf):
         raise PolicyViolationError('Watcher workflows must be read-only extraction workflows.')
+    compiled = (wf.preconditions_json or {}).get('compiled_skill') or {}
+    is_compiled_api = bool(compiled.get('compiled') and compiled.get('mode') == 'zcrm_direct_api')
+    has_extraction = is_compiled_api or any(
+        is_extraction_action(s.get('action_type')) for s in (wf.actions_json or [])
+    )
+    if not has_extraction:
+        raise PolicyViolationError(
+            f"Workflow '{wf.name}' has no table extraction step to monitor. "
+            "Link a read-only extraction workflow (e.g. 'Extract All Leads (Watcher Ready)' or a compiled Direct API skill)."
+        )
+    watcher_diffs: list = []
     task = await run_saved_workflow(db, settings=settings, browser_manager=browser_manager, gateway=gateway,
-                                    workflow_id=wf.id, user_id=user_id, params=payload.params)
-    return {'task_id': task.id, 'status': task.status, 'last_checked_at': record.last_checked_at}
+                                    workflow_id=wf.id, user_id=user_id, params=payload.params,
+                                    raw_api_key=raw_api_key, watcher_diffs=watcher_diffs)
+    db.refresh(record)
+    diff = next((d for d in watcher_diffs if d.get('watcher_id') == record.id), None)
+    return {
+        'task_id': task.id,
+        'status': task.status,
+        'last_checked_at': record.last_checked_at,
+        'last_snapshot_hash': record.last_snapshot_hash,
+        'error_message': task.error_message,
+        'savings': (task.plan_json or {}).get('savings'),
+        'diff': diff,
+    }
 
 @router.post('/notifications/{notification_id}/email-preview', response_model=DeliveryResponse,
              status_code=201, tags=['Notifications (Phase 3)'])

@@ -25,6 +25,7 @@ from app.core.security import canonical_hash
 from app.db.models import (
     ActionLogRecord,
     BrowserSessionRecord,
+    ConversationMessageRecord,
     EvidenceTimelineRecord,
     ExecutionCheckpointRecord,
     ExtractionResultRecord,
@@ -78,9 +79,16 @@ class WorkflowReplayService:
         schedule_run_id: str | None = None,
         prepare_only: bool = False,
         prepared_task_id: str | None = None,
+        raw_api_key: str = "",
     ) -> TaskRecord:
         wf = get_owned_workflow(db, workflow_id, user_id)
         resolved_params, substituted_actions = validate_and_substitute_params(wf, params)
+        compiled_meta = (wf.preconditions_json or {}).get("compiled_skill") or {}
+        is_compiled_api = (
+            isinstance(compiled_meta, dict)
+            and compiled_meta.get("compiled")
+            and compiled_meta.get("mode") == "zcrm_direct_api"
+        )
 
         # Validate workflow date filter consistency BEFORE launching a browser.
         wf_date_spec = resolve_task_date_filter(
@@ -108,7 +116,7 @@ class WorkflowReplayService:
                         f"'{lost_date_spec['raw']}', which is missing from the saved workflow definition. "
                         "Re-promote the task or add date_filter to the extraction step instead of returning unfiltered results."
                     )
-        if wf_date_spec is not None and not any(is_extraction_action(s.get("action_type")) for s in substituted_actions):
+        if wf_date_spec is not None and not is_compiled_api and not any(is_extraction_action(s.get("action_type")) for s in substituted_actions):
             raise ValidationFailedError(
                 f"Workflow '{wf.name}' requires date filter '{wf_date_spec['raw']}' "
                 "but has no table extraction step to enforce it."
@@ -144,13 +152,61 @@ class WorkflowReplayService:
                     or (task.plan_json or {}).get('workflow_version') != wf.version
                     or not (task.plan_json or {}).get('prepared_workflow')):
                 raise PolicyViolationError('Prepared workflow is no longer runnable. Start a new run.')
+            # Fast-path compiled direct REST API skills before starting any Chromium session.
+            if is_compiled_api and not prepare_only and raw_api_key:
+                from app.workflows.compiler import execute_compiled_api_workflow
+                api_task = execute_compiled_api_workflow(
+                    db,
+                    wf=wf,
+                    user_id=user_id,
+                    raw_api_key=raw_api_key,
+                    settings=self.settings,
+                    prepared_task=task,
+                    runtime_params=resolved_params,
+                )
+                if api_task is not None:
+                    return api_task
             bs_id = task.browser_session_id
+            if not bs_id:
+                find_idle = getattr(self.browser_manager, "find_idle_session", None)
+                bs_id = find_idle(db, user_id) if callable(find_idle) else None
+                if not bs_id:
+                    bs = BrowserSessionRecord(
+                        user_id=user_id,
+                        name=f"wf-{wf.id[:8]}",
+                        headless=self.settings.browser_headless,
+                        persistent=True,
+                    )
+                    db.add(bs)
+                    db.flush()
+                    bs_id = bs.id
+                task.browser_session_id = bs_id
             task.status = 'running'
             task.started_at = datetime.now(timezone.utc)
             db.commit()
         else:
-            bs_id = browser_session_id or self.browser_manager.find_idle_session(db, user_id)
-            if not bs_id:
+            if is_compiled_api and not prepare_only and raw_api_key:
+                from app.workflows.compiler import execute_compiled_api_workflow
+                api_task = execute_compiled_api_workflow(
+                    db,
+                    wf=wf,
+                    user_id=user_id,
+                    raw_api_key=raw_api_key,
+                    settings=self.settings,
+                    runtime_params=resolved_params,
+                )
+                if api_task is not None:
+                    if batch_item_id:
+                        from app.db.models import BulkBatchItemRecord
+                        db.get(BulkBatchItemRecord, batch_item_id).task_id = api_task.id
+                        db.commit()
+                    if schedule_run_id:
+                        from app.db.models import ScheduleRunRecord
+                        db.get(ScheduleRunRecord, schedule_run_id).task_id = api_task.id
+                        db.commit()
+                    return api_task
+            bs_id = None if (is_compiled_api and prepare_only) else (browser_session_id or self.browser_manager.find_idle_session(db, user_id))
+            if not bs_id and not (is_compiled_api and prepare_only):
                 bs = BrowserSessionRecord(
                     user_id=user_id,
                     name=f"wf-{wf.id[:8]}",
@@ -172,7 +228,8 @@ class WorkflowReplayService:
                     "workflow_version": wf.version,
                     "params": resolved_params,
                     "steps": substituted_actions,
-                    "planner_source": "workflow_replay",
+                    "planner_source": "compiled_skill_api" if is_compiled_api else "workflow_replay",
+                    "compiled_skill_name": wf.name if compiled_meta.get("compiled") else None,
                     "productivity_scope": authorization_ref,
                     "deterministic_only": deterministic_only,
                     "prepared_workflow": prepare_only,
@@ -239,21 +296,9 @@ class WorkflowReplayService:
                     requires_approval=wf_step.requires_approval,
                 )
                 risk_level, needs_approval, reason = classify_action_risk(step_for_exec)
-                # Read-only UI filter/option selection clicks should never block scheduled workflows.
-                _target_l = str(wf_step.target or "").lower()
-                _desc_l = str(wf_step.description or "").lower()
-                _is_readonly_filter_click = (
-                    wf_step.action_type.value == "click"
-                    and not wf_step.has_side_effect
-                    and (
-                        'role="option"' in _target_l
-                        or "filter" in _target_l
-                        or "data-value=" in _target_l
-                        or "filter" in _desc_l
-                        or _desc_l.startswith("click choose ")
-                    )
-                    and not any(w in _desc_l for w in ("delete", "remove", "submit", "send", "save", "create", "update"))
-                )
+                # Read-only UI filter/option selection clicks should never block scheduled or watcher workflows.
+                from app.productivity.safety import is_readonly_filter_click
+                _is_readonly_filter_click = is_readonly_filter_click(wf_step.model_dump(mode="json"))
                 if _is_readonly_filter_click:
                     needs_approval = False
                 if (needs_approval or wf_step.requires_approval or wf_step.has_side_effect) and not _is_readonly_filter_click:
@@ -540,6 +585,19 @@ class WorkflowReplayService:
                     promote_locator_proposal(db, proposal_id=prop_id, user_id=user_id)
             else:
                 wf.failed_runs += 1
+
+            # Attach Cost-to-Zero live Savings Badge telemetry to every workflow replay run.
+            from app.workflows.compiler import attach_workflow_replay_savings
+            attach_workflow_replay_savings(db, wf=wf, task=task, duration_ms=duration_ms)
+            # Sync any attached Z-Ask assistant message bubble.
+            from app.core.task_summary import task_summary_text
+            assistant = (
+                db.query(ConversationMessageRecord)
+                .filter_by(task_id=task.id, user_id=user_id, role="assistant")
+                .first()
+            )
+            if assistant is not None:
+                assistant.content = task_summary_text(task)
 
             db.commit()
             db.refresh(task)

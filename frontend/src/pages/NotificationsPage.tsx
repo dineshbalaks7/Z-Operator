@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Bell, Check, CheckCheck } from 'lucide-react';
 import type { NotificationItem } from '../types/api';
 import { api } from '../lib/api';
-import { Button, EmptyState, SkeletonRows, StatusBadge } from '../components/ui/Glass';
+import { Button, EmptyState, LoadingBar, SkeletonRows, StatusBadge } from '../components/ui/Glass';
 import { useToast } from '../context/ToastContext';
 
 export function NotificationsPage({
@@ -14,6 +14,8 @@ export function NotificationsPage({
   const [items, setItems] = useState<NotificationItem[]>([]);
   const [filter, setFilter] = useState<'all' | 'unread'>('all');
   const [loading, setLoading] = useState(true);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [markingAll, setMarkingAll] = useState(false);
 
   const load = async () => {
     setLoading(true);
@@ -33,24 +35,30 @@ export function NotificationsPage({
   }, [filter]);
 
   const markRead = async (id: string) => {
+    setBusyId(id);
     try {
       await api.markNotificationRead(id);
       toast.push('Marked as read', 'info');
       await load();
     } catch (err: any) {
       toast.push('Failed to update notification', 'error', err?.message);
+    } finally {
+      setBusyId(null);
     }
   };
 
   const markAllRead = async () => {
     const unread = items.filter((n) => !n.is_read);
     if (unread.length === 0) return;
+    setMarkingAll(true);
     try {
       await Promise.all(unread.map((n) => api.markNotificationRead(n.id)));
       toast.push(`Marked ${unread.length} as read`, 'success');
       await load();
     } catch (err: any) {
       toast.push('Failed to mark all read', 'error', err?.message);
+    } finally {
+      setMarkingAll(false);
     }
   };
 
@@ -82,16 +90,17 @@ export function NotificationsPage({
             ))}
           </div>
           {unreadCount > 0 && (
-            <Button variant="secondary" size="sm" onClick={markAllRead}>
-              <CheckCheck className="h-3.5 w-3.5" />
-              Mark all read
+            <Button variant="secondary" size="sm" loading={markingAll} onClick={markAllRead}>
+              {!markingAll && <CheckCheck className="h-3.5 w-3.5" />}
+              {markingAll ? 'Updating…' : 'Mark all read'}
             </Button>
           )}
         </div>
       </div>
 
       <div className="flex-1 min-h-0 glass-panel rounded-2xl overflow-y-auto">
-        {loading ? (
+        <LoadingBar active={loading && items.length > 0} />
+        {loading && items.length === 0 ? (
           <SkeletonRows count={4} />
         ) : items.length === 0 ? (
           <EmptyState
@@ -126,8 +135,8 @@ export function NotificationsPage({
                   </p>
                 </div>
                 {!n.is_read && (
-                  <Button variant="ghost" size="sm" onClick={() => markRead(n.id)} className="shrink-0">
-                    <Check className="h-3.5 w-3.5" /> Read
+                  <Button variant="ghost" size="sm" loading={busyId === n.id} onClick={() => markRead(n.id)} className="shrink-0">
+                    {busyId !== n.id && <Check className="h-3.5 w-3.5" />} Read
                   </Button>
                 )}
               </div>

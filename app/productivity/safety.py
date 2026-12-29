@@ -57,11 +57,35 @@ def validated_params(wf: WorkflowRecord, params: dict[str, Any]) -> tuple[dict, 
     return resolved, steps
 
 
+def is_readonly_filter_click(step: dict[str, Any]) -> bool:
+    """Return True strictly for benign UI filter/dropdown option clicks with no side effects."""
+    action_type = str(step.get("action_type") or "")
+    if hasattr(step.get("action_type"), "value"):
+        action_type = step["action_type"].value
+    if action_type != "click" or step.get("has_side_effect") or step.get("requires_approval"):
+        return False
+    target_l = str(step.get("target") or "").lower()
+    desc_l = str(step.get("description") or "").lower()
+    if any(w in desc_l for w in ("delete", "remove", "submit", "send", "save", "create", "update")):
+        return False
+    return (
+        'role="option"' in target_l
+        or "filter" in target_l
+        or "data-value=" in target_l
+        or "filter" in desc_l
+        or desc_l.startswith("click choose ")
+    )
+
+
 def needs_authorization(wf: WorkflowRecord) -> bool:
     from app.schemas.plan import ActionStep
     from app.security.approval import classify_action_risk
     return wf.risk_level == "high" or any(
-        s.get("has_side_effect") or s.get("requires_approval") or classify_action_risk(
-            ActionStep.model_validate(s)
-        )[1] for s in wf.actions_json or []
+        s.get("has_side_effect")
+        or s.get("requires_approval")
+        or (
+            not is_readonly_filter_click(s)
+            and classify_action_risk(ActionStep.model_validate(s))[1]
+        )
+        for s in wf.actions_json or []
     )

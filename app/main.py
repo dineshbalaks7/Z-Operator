@@ -11,7 +11,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
-from app.api import approvals, conversations, evidence, previews, productivity, radar, results, sessions, tasks, teach, team_contacts, telegram, usage, voice, workflows
+from app.api import approvals, compiler, conversations, evidence, previews, productivity, radar, results, sessions, tasks, teach, team_contacts, telegram, usage, voice, workflows
 from app.browser.manager import BrowserSessionManager
 from app.core.config import Settings, get_settings
 from app.core.exceptions import register_exception_handlers
@@ -63,7 +63,8 @@ def create_app(
         async def scheduled_runner(db, schedule, run):
             return await run_saved_workflow(db, settings=cfg, browser_manager=browser_manager,
                 gateway=gateway, workflow_id=schedule.workflow_id, user_id=schedule.user_id,
-                params=schedule.params_json or {}, schedule_run_id=run.id)
+                params=schedule.params_json or {}, schedule_run_id=run.id,
+                raw_api_key=os.getenv("ZCRM_API_KEY", "").strip())
         scheduler = SchedulerRuntime(session_factory=db_manager.SessionLocal, runner=scheduled_runner, settings=cfg)
         app.state.scheduler = scheduler
         if cfg.scheduler_enabled:
@@ -128,6 +129,7 @@ def create_app(
     app.include_router(results.router)
     app.include_router(usage.router)
     app.include_router(workflows.router)
+    app.include_router(compiler.router)
     app.include_router(teach.router)
     app.include_router(previews.router)
     app.include_router(evidence.router)

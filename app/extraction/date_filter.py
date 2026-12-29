@@ -48,11 +48,17 @@ _EXPLICIT_RANGE_PATTERNS = (
         re.IGNORECASE,
     ),
 )
+_WORD_NUMBERS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
+    "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13,
+    "fourteen": 14, "fifteen": 15, "twenty": 20, "thirty": 30, "sixty": 60, "ninety": 90,
+}
+_WORD_NUM_RE = "|".join(_WORD_NUMBERS.keys())
 _RELATIVE_IN_TEXT_RE = re.compile(
-    r"\b("
-    r"daily|today|yesterday|this\s+week|last\s+month|"
-    r"(?:last|past)\s+(-?\d+)\s+days?"
-    r")\b",
+    rf"\b("
+    rf"daily|today|yesterday|this\s+week|last\s+month|"
+    rf"(?:last|past)\s+(-?\d+|{_WORD_NUM_RE})\s+days?"
+    rf")\b",
     re.IGNORECASE,
 )
 _EXTRACTION_ACTIONS = frozenset({"extract_table", "paginate_and_extract"})
@@ -196,9 +202,10 @@ def parse_date_filter_spec(raw: Any) -> dict[str, Any]:
     explicit = _parse_explicit_range_match(raw)
     if explicit is not None:
         return explicit
-    m = re.fullmatch(r"(?:last|past)\s+(-?\d+)\s+days?", text)
+    m = re.fullmatch(rf"(?:last|past)\s+(-?\d+|{_WORD_NUM_RE})\s+days?", text)
     if m:
-        days = int(m.group(1))
+        raw_num = m.group(1).lower()
+        days = _WORD_NUMBERS[raw_num] if raw_num in _WORD_NUMBERS else int(raw_num)
         if not (1 <= days <= 3650):
             raise ValidationFailedError(
                 f"Date filter day count must be between 1 and 3650, got {days}."

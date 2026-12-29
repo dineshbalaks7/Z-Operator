@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { motion } from 'framer-motion';
-import { ArrowRight, KeyRound, ShieldCheck, Sun, Moon } from 'lucide-react';
+import { ArrowRight, ExternalLink, KeyRound, ShieldCheck, Sun, Moon } from 'lucide-react';
 import { api, setStoredApiKey } from '../lib/api';
 import { Button, Input } from '../components/ui/Glass';
 import { useTheme } from '../context/ThemeContext';
@@ -84,8 +84,8 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (key: string) =
             </div>
           )}
 
-          <Button type="submit" variant="primary" disabled={loading} className="w-full h-10">
-            {loading ? 'Connecting...' : 'Enter Workspace'}
+          <Button type="submit" variant="primary" loading={loading} className="w-full h-10">
+            {loading ? 'Connecting…' : 'Enter Workspace'}
             {!loading && <ArrowRight className="h-3.5 w-3.5" />}
           </Button>
 
@@ -105,9 +105,38 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (key: string) =
         </form>
 
         <p className="text-center text-[11px] text-[var(--text-muted)] mt-5">
-          Powered by Groq <span className="font-mono-code">openai/gpt-oss-20b</span> · Playwright · LangGraph
+          Autonomous execution · Human-approved · Zero-AI replay
         </p>
       </motion.div>
+
+      <div className="fixed bottom-4 right-4 z-10 w-[260px] max-w-[calc(100vw-2rem)] rounded-2xl border border-[var(--border-hairline)] glass-chrome px-3.5 py-2.5 text-[11px] text-[var(--text-secondary)] space-y-1">
+        <p className="font-medium text-[var(--text-primary)]">
+          Ensure Render backends are awake
+        </p>
+        <p className="text-[var(--text-muted)] leading-snug">
+          Free instances sleep when idle:
+        </p>
+        <div className="flex flex-col gap-1 pt-0.5">
+          <a
+            href="https://z-operator-backend-j8zz.onrender.com/health"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline font-medium"
+          >
+            Z-Operator Backend
+            <ExternalLink className="h-3 w-3 shrink-0" />
+          </a>
+          <a
+            href="https://z-crm-backend.onrender.com/health"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline font-medium"
+          >
+            Z-CRM Backend
+            <ExternalLink className="h-3 w-3 shrink-0" />
+          </a>
+        </div>
+      </div>
     </div>
   );
 }

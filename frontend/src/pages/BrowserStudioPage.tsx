@@ -3,7 +3,7 @@ import { Globe, Plus, Trash2, RefreshCw } from 'lucide-react';
 import type { BrowserSession, BrowserSessionCapacity, TaskResponse, TaskReview } from '../types/api';
 import { api } from '../lib/api';
 import { BrowserPreviewPane } from '../components/BrowserPreviewPane';
-import { Button, EmptyState, Input, Modal, SkeletonRows, StatusBadge } from '../components/ui/Glass';
+import { Button, EmptyState, Input, LoadingBar, Modal, SkeletonRows, StatusBadge } from '../components/ui/Glass';
 import { useToast } from '../context/ToastContext';
 
 type SessionFilter = 'all' | 'live' | 'stale' | 'closed';
@@ -49,6 +49,9 @@ export function BrowserStudioPage() {
   const [selectedTask, setSelectedTask] = useState<TaskResponse | null>(null);
   const [review, setReview] = useState<TaskReview | null>(null);
   const [loading, setLoading] = useState(true);
+  const [launching, setLaunching] = useState(false);
+  const [closingId, setClosingId] = useState<string | null>(null);
+  const [evidenceLoading, setEvidenceLoading] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [name, setName] = useState('crm-session');
   const [headless, setHeadless] = useState(true);
@@ -81,14 +84,18 @@ export function BrowserStudioPage() {
 
   const handleSelectTask = async (t: TaskResponse) => {
     setSelectedTask(t);
+    setEvidenceLoading(true);
     try {
       setReview(await api.reviewTask(t.id));
     } catch {
       setReview(null);
+    } finally {
+      setEvidenceLoading(false);
     }
   };
 
   const handleCreateSession = async () => {
+    setLaunching(true);
     try {
       await api.createSession({ name: name.trim() || 'session', headless, persistent: true });
       toast.push('Browser session launched', 'success');
@@ -96,10 +103,13 @@ export function BrowserStudioPage() {
       await loadAll();
     } catch (err: any) {
       toast.push('Session launch failed', 'error', err?.message);
+    } finally {
+      setLaunching(false);
     }
   };
 
   const handleCloseSession = async (session: BrowserSession) => {
+    setClosingId(session.id);
     try {
       await api.closeSession(session.id);
       toast.push(
@@ -109,6 +119,8 @@ export function BrowserStudioPage() {
       await loadAll();
     } catch (err: any) {
       toast.push('Could not close session', 'error', err?.message);
+    } finally {
+      setClosingId(null);
     }
   };
 
@@ -133,8 +145,8 @@ export function BrowserStudioPage() {
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <Button variant="secondary" size="sm" onClick={loadAll}>
-            <RefreshCw className="h-3.5 w-3.5" />
+          <Button variant="secondary" size="sm" disabled={loading} onClick={loadAll}>
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             Refresh
           </Button>
           <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
@@ -222,6 +234,7 @@ export function BrowserStudioPage() {
                         variant="ghost"
                         size="icon"
                         className="h-7 w-7 shrink-0"
+                        loading={closingId === s.id}
                         onClick={() => handleCloseSession(s)}
                         aria-label={s.runtime_state === 'stale' ? 'Mark stale session closed' : 'Close session'}
                         title={s.runtime_state === 'stale' ? 'Mark stale record closed' : 'Close live session'}
@@ -260,7 +273,8 @@ export function BrowserStudioPage() {
           </div>
         </div>
 
-        <div className="lg:col-span-8 min-h-[360px] min-w-0">
+        <div className="lg:col-span-8 min-h-[360px] min-w-0 flex flex-col">
+          <LoadingBar active={evidenceLoading} />
           <BrowserPreviewPane
             task={selectedTask}
             screenshots={review?.screenshots || []}
@@ -281,8 +295,10 @@ export function BrowserStudioPage() {
             Run headless
           </label>
           <div className="flex justify-end gap-2 pt-2">
-            <Button variant="secondary" onClick={() => setCreateOpen(false)}>Cancel</Button>
-            <Button variant="primary" onClick={handleCreateSession}>Launch Session</Button>
+            <Button variant="secondary" disabled={launching} onClick={() => setCreateOpen(false)}>Cancel</Button>
+            <Button variant="primary" loading={launching} onClick={handleCreateSession}>
+              {launching ? 'Launching…' : 'Launch Session'}
+            </Button>
           </div>
         </div>
       </Modal>

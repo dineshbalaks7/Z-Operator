@@ -189,6 +189,90 @@ export interface WorkflowActionStep {
   has_side_effect?: boolean;
 }
 
+export interface SavingsInfo {
+  mode: 'zcrm_direct_api' | 'browser_replay' | string;
+  deterministic: boolean;
+  actual_llm_calls: number;
+  actual_tokens: number;
+  actual_duration_ms: number;
+  baseline_llm_calls: number;
+  baseline_tokens: number;
+  baseline_duration_ms: number;
+  baseline_source: 'observed' | 'hybrid' | 'estimated' | string;
+  calls_saved: number;
+  tokens_saved: number;
+  usd_saved: number;
+  usd_rate_per_1k_tokens: number;
+  duration_saved_ms: number;
+  skill_id?: string | null;
+  skill_name?: string | null;
+  label: string;
+}
+
+export interface CompilerInfo {
+  compiled: boolean;
+  mode: 'zcrm_direct_api' | 'browser_replay' | string;
+  prompt_fingerprint: string | null;
+  canonical_prompt: string | null;
+  upgraded_from_browser: boolean;
+  can_upgrade_to_api: boolean;
+  upgrade_entity: string | null;
+  missing_date_filter?: string | null;
+  baseline_tokens: number;
+  baseline_duration_ms: number;
+  baseline_source: string;
+  estimated_tokens_saved_per_run: number;
+  estimated_usd_saved_per_run: number;
+  estimated_duration_saved_ms_per_run: number;
+  total_calls_saved: number;
+  total_tokens_saved: number;
+  total_usd_saved: number;
+  total_duration_saved_ms: number;
+}
+
+export interface CompileSuggestion {
+  prompt_fingerprint: string;
+  canonical_prompt: string;
+  suggested_name: string;
+  source_task_id: string;
+  existing_workflow_id: string | null;
+  repeat_count: number;
+  verified_count: number;
+  last_run_at: string | null;
+  target_mode: 'zcrm_direct_api' | 'browser_replay' | string;
+  upgraded_from_browser: boolean;
+  can_upgrade_to_api: boolean;
+  entity: string | null;
+  baseline_llm_calls: number;
+  baseline_tokens: number;
+  baseline_duration_ms: number;
+  baseline_source: string;
+  estimated_usd_saved_per_run: number;
+  estimated_duration_saved_ms_per_run: number;
+  savings_preview_label: string;
+}
+
+export interface CompilerSummary {
+  compiled_skill_count: number;
+  direct_api_skill_count: number;
+  upgradeable_workflow_count: number;
+  pending_suggestion_count: number;
+  total_zero_llm_runs: number;
+  total_calls_saved: number;
+  total_tokens_saved: number;
+  total_usd_saved: number;
+  total_duration_saved_ms: number;
+  suggestions: CompileSuggestion[];
+  usd_rate_per_1k_tokens: number;
+}
+
+export interface MatchSkillResponse {
+  matched: boolean;
+  workflow: Workflow | null;
+  mode: string | null;
+  savings_preview: CompilerInfo | null;
+}
+
 export interface Workflow {
   id: string;
   user_id: string;
@@ -211,6 +295,7 @@ export interface Workflow {
   last_run_at: string | null;
   created_at: string;
   updated_at: string;
+  compiler?: CompilerInfo | null;
 }
 
 export interface WorkflowVersion {

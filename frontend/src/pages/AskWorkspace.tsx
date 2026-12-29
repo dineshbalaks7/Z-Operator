@@ -25,6 +25,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type {
+  CompileSuggestion,
   ConversationMessage,
   ConversationSummary,
   TaskEvent,
@@ -36,7 +37,8 @@ import type {
 import { api, downloadAuthenticatedBlob, subscribeTaskEvents } from '../lib/api';
 import { resolveConversationReport } from '../lib/reportContext';
 import { BrowserPreviewPane } from '../components/BrowserPreviewPane';
-import { Button, StatusBadge } from '../components/ui/Glass';
+import { SavingsBadge } from '../components/SavingsBadge';
+import { Button, LoadingBar, SkeletonRows, StatusBadge } from '../components/ui/Glass';
 import { useToast } from '../context/ToastContext';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 
@@ -81,11 +83,24 @@ export function AskWorkspace({
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ConversationMessage[]>([]);
   const [showHistoryMenu, setShowHistoryMenu] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [downloadingExcel, setDownloadingExcel] = useState(false);
+  const [approvalBusyId, setApprovalBusyId] = useState<string | null>(null);
 
   const [activeTask, setActiveTask] = useState<TaskResponse | null>(null);
   const [savingWorkflow, setSavingWorkflow] = useState(false);
   const [savedTaskIds, setSavedTaskIds] = useState<string[]>([]);
   const [workflowName, setWorkflowName] = useState('');
+  const [compileSuggestions, setCompileSuggestions] = useState<CompileSuggestion[]>([]);
+  const [compilingFp, setCompilingFp] = useState<string | null>(null);
+  const [dismissedFps, setDismissedFps] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('zop_compiler_dismissed');
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  });
   const [review, setReview] = useState<TaskReview | null>(null);
   const [liveEvents, setLiveEvents] = useState<TaskEvent[]>([]);
   const [submitting, setSubmitting] = useState(false);
@@ -150,6 +165,7 @@ export function AskWorkspace({
   };
 
   const loadConversations = async (autoOpenLatest = false) => {
+    setHistoryLoading(true);
     try {
       const list = await api.listConversations();
       setConversations(list);
@@ -158,12 +174,52 @@ export function AskWorkspace({
       }
     } catch {
       // silent on initial load
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  const loadCompileSuggestions = async () => {
+    try {
+      setCompileSuggestions(await api.getCompilerSuggestions(2, 5));
+    } catch {
+      // silent on initial load
     }
   };
 
   useEffect(() => {
     loadConversations(!startFresh);
+    loadCompileSuggestions();
   }, []);
+
+  const handleDismissSuggestion = (fp: string) => {
+    const next = Array.from(new Set([...dismissedFps, fp]));
+    setDismissedFps(next);
+    try {
+      localStorage.setItem('zop_compiler_dismissed', JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  };
+
+  const handleCompileSuggestion = async (s: CompileSuggestion) => {
+    setCompilingFp(s.prompt_fingerprint);
+    try {
+      const compiled = await api.compileSkill({
+        task_id: s.source_task_id,
+        name: s.suggested_name,
+        upgrade_to_api: true,
+      });
+      setCompileSuggestions((prev) => prev.filter((item) => item.prompt_fingerprint !== s.prompt_fingerprint));
+      onApprovalsChanged();
+      const modeText = compiled.compiler?.mode === 'zcrm_direct_api' ? 'Direct REST API' : 'Zero-AI Browser Replay';
+      toast.push(`Compiled "${compiled.name}"`, 'success', `${modeText} · 0 LLM tokens per run.`);
+    } catch (err: any) {
+      toast.push('Compile failed', 'error', err?.message);
+    } finally {
+      setCompilingFp(null);
+    }
+  };
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -274,9 +330,22 @@ export function AskWorkspace({
     setMessages((prev) => [...prev, optimisticUserMsg]);
 
     try {
+      // Cost-to-Zero fast path: check compiled Zero-AI skills BEFORE calling the routing LLM!
+      let matchedCompiledSkill: Workflow | null = null;
+      if (!selectedWorkflowId && !overrideInstruction) {
+        try {
+          const match = await api.matchCompiledSkill(rawText);
+          if (match.matched && match.workflow) {
+            matchedCompiledSkill = match.workflow;
+          }
+        } catch {
+          // fall through to normal routing if matcher fails
+        }
+      }
+
       // Let Groq LLM choose the execution path (email / telegram / whatsapp / rank_table / browser_task)
       const prevExt = prevReview?.extractions?.[0];
-      if (!overrideInstruction && !selectedWorkflowId) {
+      if (!matchedCompiledSkill && !overrideInstruction && !selectedWorkflowId) {
         let contacts: Array<{ name: string; role: string; email: string; whatsapp: string; telegram_chat_id?: string }> = [];
         try {
           const saved = localStorage.getItem('zop_team_contacts');
@@ -699,6 +768,14 @@ export function AskWorkspace({
         const [rev, detail] = await Promise.all([api.reviewTask(finished.id), api.getConversation(convId)]);
         setReview(rev);
         setMessages(detail.messages);
+        if (finished.plan_json?.savings?.skill_name) {
+          toast.push(
+            `Instant Skill: ${finished.plan_json.savings.skill_name}`,
+            'success',
+            finished.plan_json.savings.label,
+          );
+        }
+        loadCompileSuggestions();
         onApprovalsChanged();
       }
     } catch (err: any) {
@@ -711,22 +788,28 @@ export function AskWorkspace({
   };
 
   const handleApproveInline = async (approvalId: string, actionHash: string) => {
+    setApprovalBusyId(approvalId);
     try {
       await api.approveAction(approvalId, { expected_action_hash: actionHash, note: 'Approved from workspace' }, true);
       toast.push('Action approved and resumed', 'success');
       if (activeTask) await refreshReview(activeTask.id);
     } catch (err: any) {
       toast.push('Approval failed', 'error', err?.message);
+    } finally {
+      setApprovalBusyId(null);
     }
   };
 
   const handleRejectInline = async (approvalId: string, actionHash: string) => {
+    setApprovalBusyId(approvalId);
     try {
       await api.rejectAction(approvalId, { expected_action_hash: actionHash, note: 'Rejected from workspace' });
       toast.push('Action rejected', 'info');
       if (activeTask) await refreshReview(activeTask.id);
     } catch (err: any) {
       toast.push('Rejection failed', 'error', err?.message);
+    } finally {
+      setApprovalBusyId(null);
     }
   };
 
@@ -755,6 +838,8 @@ export function AskWorkspace({
   const latestExtraction = review?.extractions?.[0] || null;
   const pendingApprovals = review?.approvals?.filter((a) => a.status === 'pending') || [];
   const activeConversation = conversations.find((c) => c.id === activeConvId) || null;
+  const topCompileSuggestion =
+    compileSuggestions.find((s) => !dismissedFps.includes(s.prompt_fingerprint)) || null;
 
   return (
     <div ref={containerRef} className="flex-1 min-h-0 flex gap-2.5 overflow-hidden relative">
@@ -802,6 +887,7 @@ export function AskWorkspace({
             </div>
 
             {/* Conversation History Popover */}
+            <LoadingBar active={isTaskActive || submitting} className="absolute left-0 right-0 bottom-0" />
             <AnimatePresence>
               {showHistoryMenu && (
                 <motion.div
@@ -821,7 +907,9 @@ export function AskWorkspace({
                     </button>
                   </div>
                   <div className="overflow-y-auto space-y-0.5 flex-1">
-                    {conversations.length === 0 ? (
+                    {historyLoading && conversations.length === 0 ? (
+                      <SkeletonRows count={3} />
+                    ) : conversations.length === 0 ? (
                       <p className="text-[12px] text-[var(--text-muted)] text-center py-6">
                         No saved conversations yet.
                       </p>
@@ -909,6 +997,11 @@ export function AskWorkspace({
                         <p className="text-[13.5px] text-[var(--text-primary)] leading-relaxed">
                           {msg.content}
                         </p>
+                        {msg.task?.plan_json?.savings && (
+                          <div className="pt-0.5 flex flex-wrap items-center gap-1.5">
+                            <SavingsBadge savings={msg.task.plan_json.savings} compact />
+                          </div>
+                        )}
                         {msg.task?.status === 'needs_clarification' && /url|crm/i.test(msg.content) && (
                           <div className="flex flex-wrap items-center gap-2 pt-0.5">
                             <Button
@@ -972,10 +1065,10 @@ export function AskWorkspace({
                       action_hash: {ap.action_hash}
                     </p>
                     <div className="flex items-center gap-2">
-                      <Button variant="primary" size="sm" onClick={() => handleApproveInline(ap.id, ap.action_hash)}>
+                      <Button variant="primary" size="sm" loading={approvalBusyId === ap.id} onClick={() => handleApproveInline(ap.id, ap.action_hash)}>
                         Approve &amp; Resume
                       </Button>
-                      <Button variant="danger" size="sm" onClick={() => handleRejectInline(ap.id, ap.action_hash)}>
+                      <Button variant="danger" size="sm" disabled={approvalBusyId === ap.id} onClick={() => handleRejectInline(ap.id, ap.action_hash)}>
                         Reject
                       </Button>
                     </div>
@@ -1021,7 +1114,9 @@ export function AskWorkspace({
                           <Button
                             variant="primary"
                             size="sm"
+                            loading={downloadingExcel}
                             onClick={async () => {
+                              setDownloadingExcel(true);
                               try {
                                 if (latestExtraction?.rows_json?.length) {
                                   const rep = await api.createReport({
@@ -1046,11 +1141,13 @@ export function AskWorkspace({
                                 }
                               } catch (e: any) {
                                 toast.push('Download failed', 'error', e?.message || 'Could not export Excel.');
+                              } finally {
+                                setDownloadingExcel(false);
                               }
                             }}
                           >
-                            <Download className="h-3.5 w-3.5" />
-                            Download Excel
+                            {!downloadingExcel && <Download className="h-3.5 w-3.5" />}
+                            {downloadingExcel ? 'Exporting…' : 'Download Excel'}
                           </Button>
                         )}
                         <Button variant="secondary" size="sm" onClick={onNavigateToReports}>
@@ -1114,10 +1211,13 @@ export function AskWorkspace({
                             </span>
                           </>
                         )}
+                        {activeTask.plan_json?.savings && (
+                          <SavingsBadge savings={activeTask.plan_json.savings} />
+                        )}
                       </div>
                       {activeTask.status === 'completed' && activeTask.verification_json?.verified && <div className="flex gap-2 items-center">
                         <input aria-label="Workflow name" placeholder="Workflow name" className="glass-input rounded-lg px-2 py-1 text-sm" value={workflowName} onChange={e => setWorkflowName(e.target.value)} />
-                        <Button size="sm" disabled={savingWorkflow || workflowName.trim().length < 2 || savedTaskIds.includes(activeTask.id)} onClick={async () => {
+                        <Button size="sm" loading={savingWorkflow} disabled={workflowName.trim().length < 2 || savedTaskIds.includes(activeTask.id)} onClick={async () => {
                           setSavingWorkflow(true);
                           try { await api.promoteTaskToWorkflow(activeTask.id, workflowName.trim(), '', true); setSavedTaskIds(ids => [...ids, activeTask.id]); onApprovalsChanged(); toast.push('Workflow saved', 'success'); }
                           catch (e: any) { toast.push('Save failed', 'error', e.message); }
@@ -1350,6 +1450,44 @@ export function AskWorkspace({
           {/* Floating Glass Prompt Composer */}
           <div className="absolute bottom-3 left-3 right-3 md:left-6 md:right-6 z-20">
             <div className="max-w-3xl mx-auto">
+              {topCompileSuggestion && !isTaskActive && (
+                <div className="mb-2 glass-popover rounded-2xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 border border-emerald-500/25">
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <Zap className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
+                      <span className="text-[12px] font-semibold text-[var(--text-primary)] truncate">
+                        Repeated {topCompileSuggestion.repeat_count}× · Compile &ldquo;{topCompileSuggestion.suggested_name}&rdquo;
+                      </span>
+                      <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25">
+                        {topCompileSuggestion.can_upgrade_to_api ? 'Upgrade to Direct API' : 'Zero-AI Replay'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[var(--text-muted)] truncate">
+                      {topCompileSuggestion.savings_preview_label}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      loading={compilingFp === topCompileSuggestion.prompt_fingerprint}
+                      onClick={() => handleCompileSuggestion(topCompileSuggestion)}
+                    >
+                      {compilingFp !== topCompileSuggestion.prompt_fingerprint && <Zap className="h-3 w-3" />}
+                      {compilingFp === topCompileSuggestion.prompt_fingerprint ? 'Compiling…' : 'Compile to Zero-AI'}
+                    </Button>
+                    <button
+                      type="button"
+                      onClick={() => handleDismissSuggestion(topCompileSuggestion.prompt_fingerprint)}
+                      className="p-1 rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
+                      aria-label="Dismiss skill suggestion"
+                      title="Dismiss"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
               {selectedWorkflow && selectedWorkflow.parameters_schema_json.length > 0 && <div className="flex flex-wrap gap-3 px-3 py-2">
                 {selectedWorkflow.parameters_schema_json.map(p => <label key={p.name} className="text-xs flex flex-col gap-1">{p.description || p.name}
                   <input className="glass-input rounded-lg px-2 py-1" value={String(workflowParams[p.name] ?? '')} onChange={e => setWorkflowParams({ ...workflowParams, [p.name]: p.param_type === 'number' ? Number(e.target.value) : p.param_type === 'boolean' ? e.target.value === 'true' : e.target.value })} />

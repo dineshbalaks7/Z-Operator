@@ -1,4 +1,4 @@
-﻿"""Persistent lifecycle notifications with an atomic deduplication cooldown."""
+"""Persistent lifecycle notifications with an atomic deduplication cooldown."""
 from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from sqlalchemy import inspect

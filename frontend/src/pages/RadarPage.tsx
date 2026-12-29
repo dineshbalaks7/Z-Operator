@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { AlertTriangle, ArrowRight, CheckCircle2, RefreshCw, ShieldAlert, TrendingDown } from 'lucide-react';
 import type { RadarFinding, RevenueLeakRadarResponse } from '../types/api';
 import { api } from '../lib/api';
-import { Button, EmptyState, SkeletonRows } from '../components/ui/Glass';
+import { Button, EmptyState, LoadingBar, SkeletonRows } from '../components/ui/Glass';
 import { useToast } from '../context/ToastContext';
 
 function severityClasses(sev: RadarFinding['severity']) {
@@ -97,7 +97,8 @@ export function RadarPage({ onInvestigate }: { onInvestigate: () => void }) {
 
       {/* Findings List */}
       <div className="flex-1 min-h-0 overflow-y-auto space-y-3 pb-2">
-        {loading ? (
+        <LoadingBar active={loading && Boolean(data)} className="rounded-full" />
+        {loading && !data ? (
           <div className="glass-panel rounded-2xl p-4">
             <SkeletonRows count={4} />
           </div>
