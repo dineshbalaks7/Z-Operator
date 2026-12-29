@@ -29,3 +29,6 @@ frontend/dist/
 .vscode/
 .idea/
 .neon
+
+# TypeScript build cache
+*.tsbuildinfo
