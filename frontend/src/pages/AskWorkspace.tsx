@@ -1006,6 +1006,15 @@ export function AskWorkspace({
                         <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--status-success-soft)] text-[var(--status-success)] font-medium tabular-nums">
                           {latestExtraction.deduped_row_count} verified
                         </span>
+                        {latestExtraction.metadata_json?.proof_receipt?.receipt_id && (
+                          <span
+                            title={`Proof Receipt ${latestExtraction.metadata_json.proof_receipt.receipt_id}\nSHA-256: ${latestExtraction.metadata_json.proof_receipt.sha256}\nSource: ${latestExtraction.metadata_json.proof_receipt.source} (${latestExtraction.metadata_json.proof_receipt.execution_mode})\nRows: ${latestExtraction.metadata_json.proof_receipt.rows_returned} returned / ${latestExtraction.metadata_json.proof_receipt.rows_scanned} scanned\nFilters: ${(latestExtraction.metadata_json.proof_receipt.filters_applied || []).join('; ') || 'None'}`}
+                            className="hidden sm:inline-flex items-center gap-1 text-[10.5px] font-mono-code px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--border-hairline)]"
+                          >
+                            <ShieldCheck className="h-3 w-3" />
+                            {latestExtraction.metadata_json.proof_receipt.receipt_id}
+                          </span>
+                        )}
                       </button>
                       <div className="flex items-center gap-1.5">
                         {activeTask && (

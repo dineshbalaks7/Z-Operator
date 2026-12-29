@@ -15,7 +15,8 @@ from urllib.parse import urlparse
 import httpx
 from app.core.exceptions import AuthorizationError, NotFoundError, PolicyViolationError, ValidationFailedError
 from app.core.security import canonical_hash
-from app.db.models import DeliveryLogRecord, TaskRecord
+from app.db.models import DeliveryLogRecord, ExtractionResultRecord, TaskRecord
+from app.extraction.proof_receipt import format_proof_receipt_footer
 from app.productivity.report_studio import get_owned_report
 from app.productivity.safety import claim
 from app.workflows.service import get_owned_workflow
@@ -152,7 +153,26 @@ def approve_delivery(db, *, delivery_id, user_id, approval_ref=None):
     return rec
 
 
-def _send_via_smtp(settings, rec, attachment_path):
+def _email_body_with_receipt(db, rec) -> str:
+    body = rec.body_preview or ""
+    if not rec.task_id:
+        return body
+    ext = (
+        db.query(ExtractionResultRecord)
+        .filter(
+            ExtractionResultRecord.task_id == rec.task_id,
+            ExtractionResultRecord.user_id == rec.user_id,
+        )
+        .order_by(ExtractionResultRecord.extracted_at.desc())
+        .first()
+    )
+    receipt = (ext.metadata_json or {}).get("proof_receipt") if ext else None
+    if isinstance(receipt, dict) and receipt.get("receipt_id"):
+        return body + format_proof_receipt_footer(receipt)
+    return body
+
+
+def _send_via_smtp(settings, rec, attachment_path, body_text: str | None = None):
     if not settings.smtp_host:
         raise PolicyViolationError("SMTP_HOST is not configured.")
     if settings.smtp_username and not (settings.smtp_use_tls or settings.smtp_use_ssl):
@@ -165,7 +185,7 @@ def _send_via_smtp(settings, rec, attachment_path):
         msg['Cc'] = ', '.join(rec.cc_json)
     msg['Subject'] = rec.subject or 'Z-Operator Report'
     msg['Message-ID'] = make_msgid()
-    msg.set_content(rec.body_preview)
+    msg.set_content(body_text if body_text is not None else rec.body_preview)
     if attachment_path:
         mime = mimetypes.guess_type(str(attachment_path))[0] or 'application/octet-stream'
         main, sub = mime.split('/', 1)
@@ -188,7 +208,7 @@ def _send_via_smtp(settings, rec, attachment_path):
     return msg['Message-ID']
 
 
-def _send_via_brevo(settings, rec, attachment_path, client):
+def _send_via_brevo(settings, rec, attachment_path, client, body_text: str | None = None):
     """Send transactional email via Brevo HTTPS API (port 443; works on Render Free)."""
     if not settings.brevo_api_key:
         raise PolicyViolationError("BREVO_API_KEY is not configured.")
@@ -201,7 +221,7 @@ def _send_via_brevo(settings, rec, attachment_path, client):
         "sender": {"name": settings.brevo_sender_name or "Z-Operator", "email": settings.smtp_from_address},
         "to": [{"email": addr} for addr in rec.recipients_json],
         "subject": rec.subject or "Z-Operator Report",
-        "textContent": rec.body_preview,
+        "textContent": body_text if body_text is not None else rec.body_preview,
     }
     if rec.cc_json:
         body["cc"] = [{"email": addr} for addr in rec.cc_json]
@@ -315,13 +335,15 @@ def execute_delivery(db, *, delivery_id, user_id, settings, mock_email_sender=No
                 sender = mock_email_sender if rec.channel == 'email' else mock_whatsapp_sender
                 response_id = sender(rec, path) if sender else 'mock-' + uuid.uuid4().hex
             elif mode == 'smtp':
-                response_id = _send_via_smtp(settings, rec, path)
+                body_with_receipt = _email_body_with_receipt(db, rec)
+                response_id = _send_via_smtp(settings, rec, path, body_text=body_with_receipt)
             elif mode == 'brevo':
+                body_with_receipt = _email_body_with_receipt(db, rec)
                 if http_client is not None:
-                    response_id = _send_via_brevo(settings, rec, path, http_client)
+                    response_id = _send_via_brevo(settings, rec, path, http_client, body_text=body_with_receipt)
                 else:
                     with httpx.Client(timeout=20, follow_redirects=False) as client:
-                        response_id = _send_via_brevo(settings, rec, path, client)
+                        response_id = _send_via_brevo(settings, rec, path, client, body_text=body_with_receipt)
             else:
                 if http_client is not None:
                     response_id = _send_whatsapp(settings, rec, path, http_client)

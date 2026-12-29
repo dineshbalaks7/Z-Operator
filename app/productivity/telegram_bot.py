@@ -17,7 +17,7 @@ import json
 import logging
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -25,8 +25,16 @@ import httpx
 
 from app.core.config import Settings
 from app.core.destinations import resolve_crm_target
-from app.db.models import ExtractionResultRecord, ReportRecord, TaskRecord
+from app.db.models import (
+    ApprovalRequestRecord,
+    DeliveryLogRecord,
+    ExtractionResultRecord,
+    ReportRecord,
+    TaskRecord,
+)
 from app.executor.graph import TaskExecutorService
+from app.productivity.delivery import approve_delivery, execute_delivery
+from app.productivity.radar import compute_radar_findings
 from app.productivity.report_studio import generate_report_from_task
 
 logger = logging.getLogger(__name__)
@@ -34,7 +42,8 @@ logger = logging.getLogger(__name__)
 # Pinned quick-menu keyboard shown above the chat input box
 MAIN_REPLY_KEYBOARD: dict[str, Any] = {
     "keyboard": [
-        [{"text": "📊 Dashboard"}, {"text": "⏳ Pending Enquiries"}],
+        [{"text": "📊 Dashboard"}, {"text": "🚨 Leak Radar"}],
+        [{"text": "🛡️ Approvals"}, {"text": "⏳ Pending Enquiries"}],
         [{"text": "🔥 New Leads"}, {"text": "👥 Customers"}],
         [{"text": "📅 Follow-ups"}, {"text": "💼 Opportunities"}],
         [{"text": "📄 Latest Report"}, {"text": "🔄 Refresh"}],
@@ -48,6 +57,10 @@ MAIN_INLINE_MENU: dict[str, Any] = {
     "inline_keyboard": [
         [
             {"text": "📊 Dashboard", "callback_data": "crm:dashboard"},
+            {"text": "🚨 Leak Radar", "callback_data": "crm:radar"},
+        ],
+        [
+            {"text": "🛡️ Approvals", "callback_data": "crm:approvals"},
             {"text": "⏳ Pending Enquiries", "callback_data": "crm:enquiries:pending"},
         ],
         [
@@ -762,6 +775,267 @@ class TelegramBotPoller:
         finally:
             db.close()
 
+    def _render_radar(self) -> tuple[str, dict[str, Any]]:
+        leads = list(self._cache.get("leads") or [])
+        enquiries = list(self._cache.get("enquiries") or [])
+        followups = list(self._cache.get("followups") or [])
+        quotations = list(self._cache.get("quotations") or [])
+        now = datetime.now(timezone.utc)
+        overdue = []
+        for f in followups:
+            if str(f.get("status") or "") != "Upcoming":
+                continue
+            due_raw = f.get("due_at")
+            if not due_raw:
+                continue
+            try:
+                due_dt = datetime.fromisoformat(str(due_raw).replace("Z", "+00:00"))
+                if due_dt.tzinfo is None:
+                    due_dt = due_dt.replace(tzinfo=timezone.utc)
+                if due_dt < now:
+                    overdue.append(f)
+            except ValueError:
+                continue
+        result = compute_radar_findings(
+            leads=leads,
+            enquiries=enquiries,
+            overdue_followups=overdue,
+            quotations=quotations,
+            stale_days=7,
+            now=now,
+        )
+        findings = result["findings"]
+        if not findings:
+            return (
+                "<b>✅ Revenue Leak Radar</b>\nNo stale leads, overdue follow-ups, or urgent unassigned enquiries detected.",
+                {"inline_keyboard": [[{"text": "🔄 Refresh", "callback_data": "crm:refresh"}, {"text": "🏠 Menu", "callback_data": "crm:menu"}]]},
+            )
+        sev_icon = {"critical": "🔴", "warning": "🟠", "info": "🔵"}
+        lines = [
+            "<b>🚨 Revenue Leak Radar (7d+)</b>",
+            f"Value at risk: <b>{_money(result['total_amount_at_risk'])}</b> · Alerts: <b>{result['total_alerts']}</b>\n",
+        ]
+        for f in findings:
+            icon = sev_icon.get(f["severity"], "•")
+            risk = f" ({_money(f['amount_at_risk'])})" if f["amount_at_risk"] > 0 else ""
+            lines.append(f"{icon} <b>{_esc(f['title'])}</b> — {f['count']}{risk}")
+            lines.append(f"   <i>{_esc(f['summary'], 110)}</i>")
+        kb = {
+            "inline_keyboard": [
+                [
+                    {"text": "⏳ Pending Enquiries", "callback_data": "crm:enquiries:pending"},
+                    {"text": "📅 Follow-ups", "callback_data": "crm:followups"},
+                ],
+                [
+                    {"text": "🔄 Refresh", "callback_data": "crm:refresh"},
+                    {"text": "🏠 Menu", "callback_data": "crm:menu"},
+                ],
+            ]
+        }
+        return "\n".join(lines), kb
+
+    async def _send_pending_approvals(
+        self,
+        client: httpx.AsyncClient,
+        token: str,
+        chat_id: str,
+        user_id: str,
+    ) -> None:
+        db = self._session_factory()
+        try:
+            deliveries = (
+                db.query(DeliveryLogRecord)
+                .filter(
+                    DeliveryLogRecord.user_id == user_id,
+                    DeliveryLogRecord.approval_status == "pending",
+                    DeliveryLogRecord.status == "pending",
+                )
+                .order_by(DeliveryLogRecord.created_at.desc())
+                .limit(5)
+                .all()
+            )
+            approvals = (
+                db.query(ApprovalRequestRecord)
+                .join(TaskRecord, ApprovalRequestRecord.task_id == TaskRecord.id)
+                .filter(
+                    TaskRecord.user_id == user_id,
+                    ApprovalRequestRecord.status == "pending",
+                )
+                .order_by(ApprovalRequestRecord.created_at.desc())
+                .limit(5)
+                .all()
+            )
+            if not deliveries and not approvals:
+                await self._send_html(
+                    client,
+                    token,
+                    chat_id,
+                    "<b>✅ Approval Inbox is clear!</b>\nNo pending emails or actions awaiting approval.",
+                    reply_markup=MAIN_INLINE_MENU,
+                )
+                return
+
+            for d in deliveries:
+                recips = ", ".join(d.recipients_json or [])
+                card = (
+                    f"<b>📧 Pending {d.channel.upper()} Delivery</b>\n"
+                    f"To: <code>{_esc(recips, 80)}</code>\n"
+                    f"Subject: <b>{_esc(d.subject or '—', 80)}</b>\n"
+                    f"Preview: <i>{_esc(d.body_preview, 140)}</i>\n"
+                    f"Hash: <code>{_esc((d.dedup_key or '')[:12].upper())}</code>"
+                )
+                kb = {
+                    "inline_keyboard": [
+                        [
+                            {"text": "✅ Approve & Send", "callback_data": f"apv:d:y:{d.id}"},
+                            {"text": "❌ Reject", "callback_data": f"apv:d:n:{d.id}"},
+                        ]
+                    ]
+                }
+                await self._send_html(client, token, chat_id, card, reply_markup=kb)
+
+            for a in approvals:
+                card = (
+                    f"<b>🛡️ Pending Action Approval</b>\n"
+                    f"Action: <code>{_esc(a.action_type)}</code> ({_esc(a.risk_level)})\n"
+                    f"Reason: <i>{_esc(a.reason, 140)}</i>\n"
+                    f"Hash: <code>{_esc((a.action_hash or '')[:12].upper())}</code>"
+                )
+                kb = {
+                    "inline_keyboard": [
+                        [
+                            {"text": "✅ Approve", "callback_data": f"apv:a:y:{a.id}"},
+                            {"text": "❌ Reject", "callback_data": f"apv:a:n:{a.id}"},
+                        ]
+                    ]
+                }
+                await self._send_html(client, token, chat_id, card, reply_markup=kb)
+        finally:
+            db.close()
+
+    async def _handle_approval_callback(
+        self,
+        client: httpx.AsyncClient,
+        token: str,
+        chat_id: str,
+        data: str,
+        message_id: int | None,
+    ) -> None:
+        parts = data.split(":")
+        if len(parts) != 4:
+            return
+        _, kind, decision, entity_id = parts
+        user_id = _resolve_bot_user_id(self._session_factory)
+        db = self._session_factory()
+        try:
+            if kind == "d":
+                rec = db.get(DeliveryLogRecord, entity_id)
+                if not rec or rec.user_id != user_id:
+                    result_text = "⚠️ Delivery not found or access denied."
+                elif rec.approval_status != "pending" or rec.status != "pending":
+                    result_text = f"ℹ️ Delivery already processed (status: <code>{_esc(rec.status)}</code>)."
+                elif decision == "n":
+                    rec.approval_status = "rejected"
+                    rec.status = "cancelled"
+                    db.commit()
+                    result_text = f"❌ <b>Rejected</b> {rec.channel.upper()} to <code>{_esc(', '.join(rec.recipients_json or []))}</code>."
+                else:
+                    approve_delivery(db, delivery_id=rec.id, user_id=user_id, approval_ref=f"telegram:{chat_id}")
+                    sent = execute_delivery(db, delivery_id=rec.id, user_id=user_id, settings=self._settings)
+                    if sent.status in {"accepted", "delivered"}:
+                        result_text = (
+                            f"✅ <b>Sent via {_esc(sent.transport_mode)}!</b>\n"
+                            f"To: <code>{_esc(', '.join(sent.recipients_json or []))}</code>\n"
+                            f"Subject: {_esc(sent.subject or '—')}"
+                        )
+                    else:
+                        result_text = f"⚠️ Delivery ended with status <code>{_esc(sent.status)}</code>: {_esc(sent.failure_reason or '', 160)}"
+            elif kind == "a":
+                ap = db.get(ApprovalRequestRecord, entity_id)
+                task = db.get(TaskRecord, ap.task_id) if ap else None
+                if not ap or not task or task.user_id != user_id:
+                    result_text = "⚠️ Approval request not found or access denied."
+                elif ap.status != "pending":
+                    result_text = f"ℹ️ Approval already decided (status: <code>{_esc(ap.status)}</code>)."
+                else:
+                    ap.status = "approved" if decision == "y" else "rejected"
+                    ap.decided_by = f"telegram:{chat_id}"
+                    ap.decided_at = datetime.now(timezone.utc)
+                    ap.decision_note = "Decided via Telegram inline button"
+                    db.commit()
+                    verb = "✅ <b>Approved</b>" if decision == "y" else "❌ <b>Rejected</b>"
+                    result_text = f"{verb} action <code>{_esc(ap.action_type)}</code> (task <code>{_esc(ap.task_id[:8])}</code>)."
+            else:
+                return
+        except Exception as exc:
+            logger.exception("Telegram approval callback failed")
+            result_text = f"❌ Action failed: {_esc(exc, 180)}"
+        finally:
+            db.close()
+
+        if message_id:
+            await self._edit_html(client, token, chat_id, message_id, result_text, reply_markup=MAIN_INLINE_MENU)
+        else:
+            await self._send_html(client, token, chat_id, result_text, reply_markup=MAIN_INLINE_MENU)
+
+    async def _handle_voice(
+        self,
+        client: httpx.AsyncClient,
+        token: str,
+        chat_id: str,
+        media: dict[str, Any],
+    ) -> None:
+        sarvam_key = os.getenv("SARVAM_API_KEY", "").strip()
+        if not sarvam_key:
+            await self._send_html(
+                client,
+                token,
+                chat_id,
+                "🎙 Voice commands need <code>SARVAM_API_KEY</code> configured on the server.",
+            )
+            return
+        file_id = str(media.get("file_id") or "").strip()
+        if not file_id:
+            return
+        try:
+            meta_resp = await client.get(
+                f"https://api.telegram.org/bot{token}/getFile",
+                params={"file_id": file_id},
+                timeout=15.0,
+            )
+            meta_resp.raise_for_status()
+            file_path = str((meta_resp.json().get("result") or {}).get("file_path") or "")
+            if not file_path:
+                raise ValueError("Missing Telegram file_path.")
+            audio_resp = await client.get(f"https://api.telegram.org/file/bot{token}/{file_path}", timeout=25.0)
+            audio_resp.raise_for_status()
+            mime_raw = str(media.get("mime_type") or "audio/ogg")
+            mime = mime_raw.split(";")[0].strip() or "audio/ogg"
+            ext = Path(file_path).suffix or ".ogg"
+
+            stt_resp = await client.post(
+                "https://api.sarvam.ai/speech-to-text",
+                headers={"api-subscription-key": sarvam_key},
+                files={"file": (f"voice{ext}", audio_resp.content, mime)},
+                data={"model": "saarika:v2.5", "language_code": "unknown"},
+                timeout=30.0,
+            )
+            if stt_resp.status_code != 200:
+                await self._send_html(client, token, chat_id, f"⚠️ Voice transcription failed (HTTP {stt_resp.status_code}).")
+                return
+            payload = stt_resp.json()
+            transcript = str(payload.get("transcript") or "").strip()
+            lang = str(payload.get("language_code") or "").strip()
+            if not transcript:
+                await self._send_html(client, token, chat_id, "🎙 Could not hear any speech — please try again.")
+                return
+            lang_note = f" ({_esc(lang)})" if lang else ""
+            await self._send_html(client, token, chat_id, f"🎙 <b>Heard{lang_note}:</b> <i>\"{_esc(transcript, 240)}\"</i>")
+            await self._handle_message(client, token, chat_id, transcript)
+        except Exception as exc:
+            logger.warning("Telegram voice handling failed: %s", exc)
+            await self._send_html(client, token, chat_id, "⚠️ Could not process that voice note right now.")
+
     # ---- Routing for buttons & messages ----
 
     async def _dispatch_action(
@@ -790,6 +1064,10 @@ class TelegramBotPoller:
             await self._send_latest_report(client, token, chat_id, user_id)
             return
 
+        if action == "crm:approvals":
+            await self._send_pending_approvals(client, token, chat_id, user_id)
+            return
+
         if action.startswith("crm:xlsx:"):
             parts = action.split(":")
             section = parts[2] if len(parts) >= 3 else ""
@@ -801,6 +1079,8 @@ class TelegramBotPoller:
             text, kb = self._render_menu()
         elif action == "crm:dashboard":
             text, kb = self._render_dashboard()
+        elif action == "crm:radar":
+            text, kb = self._render_radar()
         elif action.startswith("crm:enquiries"):
             mode = action.split(":")[2] if action.count(":") >= 2 else "pending"
             text, kb = self._render_enquiries(mode)
@@ -832,6 +1112,16 @@ class TelegramBotPoller:
         if not _is_chat_authorized(chat_id, allowed_chat_id, self._session_factory):
             await self._answer_callback(client, token, cb_id, "Access denied — ask admin to enable your Bot access in Team Contacts.")
             return
+        if data.startswith("apv:"):
+            await self._answer_callback(client, token, cb_id, "Processing approval…")
+            await self._handle_approval_callback(
+                client,
+                token,
+                chat_id,
+                data,
+                message_id=int(msg_id) if msg_id else None,
+            )
+            return
         await self._answer_callback(
             client,
             token,
@@ -860,6 +1150,12 @@ class TelegramBotPoller:
         button_map = {
             "📊 dashboard": "crm:dashboard",
             "dashboard": "crm:dashboard",
+            "🚨 leak radar": "crm:radar",
+            "leak radar": "crm:radar",
+            "radar": "crm:radar",
+            "🛡️ approvals": "crm:approvals",
+            "approvals": "crm:approvals",
+            "approval": "crm:approvals",
             "⏳ pending enquiries": "crm:enquiries:pending",
             "pending enquiries": "crm:enquiries:pending",
             "show pending enquiries": "crm:enquiries:pending",
@@ -885,6 +1181,13 @@ class TelegramBotPoller:
             await self._dispatch_action(client, token, chat_id, button_map[lower])
             return
 
+        # Voice/natural phrase shortcuts for instant (<100ms) responses
+        if re.search(r"\b(leak|radar|stale|risk|anomal)\b", lower):
+            await self._dispatch_action(client, token, chat_id, "crm:radar")
+            return
+        if re.search(r"\b(pending\s+approval|approvals?|inbox)\b", lower):
+            await self._dispatch_action(client, token, chat_id, "crm:approvals")
+            return
         if re.search(r"\b(send|get|show)\b.*\blatest\s+report\b", lower):
             await self._send_latest_report(client, token, chat_id, user_id)
             return
@@ -1024,6 +1327,10 @@ class TelegramBotPoller:
                         sender_chat_id = str((msg.get("chat") or {}).get("id", "")).strip()
                         if not _is_chat_authorized(sender_chat_id, allowed_chat_id, self._session_factory):
                             logger.debug("Ignoring Telegram message from unauthorized chat_id=%s", sender_chat_id)
+                            continue
+                        voice = msg.get("voice") or msg.get("audio")
+                        if isinstance(voice, dict) and voice.get("file_id"):
+                            await self._handle_voice(client, token, sender_chat_id, voice)
                             continue
                         text = msg.get("text")
                         if isinstance(text, str) and text.strip():

@@ -44,6 +44,7 @@ from app.extraction.date_filter import (
     resolve_task_date_filter,
 )
 from app.extraction.exporter import export_records_to_excel, process_extracted_table
+from app.extraction.proof_receipt import build_proof_receipt
 from app.extraction.ranking import rank_amount_rows
 from app.planner.outcomes import amount_ranking_request, needs_extraction, ranking_direction
 from app.llm.budget import TaskBudget
@@ -759,6 +760,16 @@ class TaskExecutorService:
             metadata["date_filter"] = date_filter_meta
         if col_filter_meta:
             metadata["column_filter"] = col_filter_meta
+        metadata["proof_receipt"] = build_proof_receipt(
+            source_url=result_data.get("source_url", ""),
+            columns=processed["columns"],
+            rows=processed["rows"],
+            raw_row_count=processed["raw_row_count"],
+            deduped_row_count=processed["deduped_row_count"],
+            count_verified=processed["count_verified"],
+            execution_mode="browser",
+            metadata=metadata,
+        )
         rec = ExtractionResultRecord(
             task_id=state["task_id"],
             user_id=state["user_id"],
@@ -803,6 +814,11 @@ class TaskExecutorService:
                 "Duplicates Removed": ext_rec.duplicates_removed,
                 "Expected Row Count": ext_rec.expected_row_count,
                 "Count Verified": ext_rec.count_verified,
+                **(
+                    {"proof_receipt": (ext_rec.metadata_json or {}).get("proof_receipt")}
+                    if (ext_rec.metadata_json or {}).get("proof_receipt")
+                    else {}
+                ),
             },
         )
         ext_rec.excel_file_path = str(out_path)

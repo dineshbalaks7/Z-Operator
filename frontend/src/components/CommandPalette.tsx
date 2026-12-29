@@ -30,6 +30,7 @@ export type NavRoute =
   | 'reports'
   | 'scheduler'
   | 'watcher'
+  | 'radar'
   | 'approvals'
   | 'notifications'
   | 'history'
@@ -71,6 +72,7 @@ export function CommandPalette({
       { id: 'reports', label: 'Report Studio', section: 'Automation', icon: FileSpreadsheet, iconColor: 'text-emerald-600 dark:text-emerald-400', keywords: 'export xlsx download email', action: () => onNavigate('reports') },
       { id: 'scheduler', label: 'Scheduler', section: 'Operations', icon: CalendarClock, iconColor: 'text-sky-600 dark:text-sky-400', keywords: 'cron recurring timer', action: () => onNavigate('scheduler') },
       { id: 'watcher', label: 'Website Watcher', section: 'Operations', icon: Radar, iconColor: 'text-violet-600 dark:text-violet-400', keywords: 'monitor diff change alerts', action: () => onNavigate('watcher') },
+      { id: 'radar', label: 'Revenue Leak Radar', section: 'Operations', icon: Radar, iconColor: 'text-rose-600 dark:text-rose-400', keywords: 'stale leads overdue followups duplicates risk', action: () => onNavigate('radar') },
       { id: 'approvals', label: 'Approval Inbox', section: 'Operations', icon: ShieldCheck, iconColor: 'text-orange-600 dark:text-orange-400', keywords: 'security preview approve reject', action: () => onNavigate('approvals') },
       { id: 'notifications', label: 'Notifications', section: 'Operations', icon: Bell, iconColor: 'text-yellow-600 dark:text-yellow-400', keywords: 'alerts unread bell updates', action: () => onNavigate('notifications') },
       { id: 'history', label: 'Task History', section: 'Insights', icon: History, iconColor: 'text-slate-600 dark:text-slate-400', keywords: 'evidence replay logs audit', action: () => onNavigate('history') },

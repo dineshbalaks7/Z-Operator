@@ -37,6 +37,7 @@ from app.extraction.date_filter import (
     extract_date_filter_from_text,
 )
 from app.extraction.exporter import export_records_to_excel, process_extracted_table
+from app.extraction.proof_receipt import build_proof_receipt
 from app.extraction.ranking import amount_value, rank_amount_rows
 from app.planner.outcomes import (
     ambiguous_ranking_request,
@@ -636,6 +637,17 @@ def try_execute_zcrm_direct(
         deduplicate=True,
     )
     extracted_at = datetime.now(timezone.utc)
+    meta["proof_receipt"] = build_proof_receipt(
+        source_url=source_url,
+        columns=processed["columns"],
+        rows=processed["rows"],
+        raw_row_count=processed["raw_row_count"],
+        deduped_row_count=processed["deduped_row_count"],
+        count_verified=processed["count_verified"],
+        execution_mode="zcrm_direct_api",
+        metadata=meta,
+        extracted_at=extracted_at,
+    )
     excel_path = settings.storage_path / f"task_{task.id}_{uuid4().hex[:8]}.xlsx"
     export_records_to_excel(
         output_path=excel_path,

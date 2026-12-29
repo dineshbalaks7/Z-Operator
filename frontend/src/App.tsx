@@ -12,6 +12,7 @@ import { TeachModePage } from './pages/TeachModePage';
 import { BulkOperatorPage } from './pages/BulkOperatorPage';
 import { ReportStudioPage } from './pages/ReportStudioPage';
 import { SchedulerPage } from './pages/SchedulerPage';
+import { RadarPage } from './pages/RadarPage';
 import { WebsiteWatcherPage } from './pages/WebsiteWatcherPage';
 import { ApprovalInboxPage } from './pages/ApprovalInboxPage';
 import { NotificationsPage } from './pages/NotificationsPage';
@@ -115,6 +116,7 @@ function WorkspaceApp() {
         {route === 'bulk' && <BulkOperatorPage workflows={workflows} />}
         {route === 'reports' && <ReportStudioPage />}
         {route === 'scheduler' && <SchedulerPage workflows={workflows} />}
+        {route === 'radar' && <RadarPage onInvestigate={() => setRoute('ask')} />}
         {route === 'watcher' && <WebsiteWatcherPage workflows={workflows} />}
         {route === 'approvals' && <ApprovalInboxPage onChanged={refreshGlobal} />}
         {route === 'notifications' && <NotificationsPage onNotificationsChanged={refreshGlobal} />}

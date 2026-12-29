@@ -15,6 +15,7 @@ import {
   BarChart3,
   Settings,
   Users,
+  TrendingDown,
   PanelLeftClose,
   PanelLeftOpen,
   Sun,
@@ -84,6 +85,7 @@ export function AppShell({
       label: 'Operations',
       items: [
         { id: 'scheduler', label: 'Scheduler', icon: CalendarClock, iconColor: 'text-sky-600 dark:text-sky-400' },
+        { id: 'radar', label: 'Leak Radar', icon: TrendingDown, iconColor: 'text-rose-600 dark:text-rose-400' },
         { id: 'watcher', label: 'Website Watcher', icon: Radar, iconColor: 'text-violet-600 dark:text-violet-400' },
         { id: 'approvals', label: 'Approval Inbox', icon: ShieldCheck, iconColor: 'text-orange-600 dark:text-orange-400', badge: pendingApprovals },
         { id: 'notifications', label: 'Notifications', icon: Bell, iconColor: 'text-yellow-600 dark:text-yellow-400', badge: unreadNotifications },

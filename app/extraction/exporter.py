@@ -125,13 +125,28 @@ def export_records_to_excel(
 
     # Evidence / Metadata sheet
     meta_ws = wb.create_sheet(title="Evidence Metadata")
-    meta_rows = [
+    meta_rows: list[tuple[str, str]] = []
+    receipt = metadata.get("proof_receipt") if isinstance(metadata, dict) else None
+    if isinstance(receipt, dict):
+        filters_txt = "; ".join(receipt.get("filters_applied") or []) or "None (all records)"
+        meta_rows.extend([
+            ("Proof Receipt ID", str(receipt.get("receipt_id", ""))),
+            ("Proof SHA-256", str(receipt.get("sha256", ""))),
+            ("Execution Mode", str(receipt.get("execution_mode", ""))),
+            ("Count Verified", "Yes" if receipt.get("count_verified") else "No"),
+            ("Rows Scanned / Returned", f"{receipt.get('rows_scanned', 0)} / {receipt.get('rows_returned', 0)}"),
+            ("Filters Applied", filters_txt),
+            ("Verified At (UTC)", str(receipt.get("verified_at_utc", ts))),
+        ])
+    meta_rows.extend([
         ("Source URL", source_url),
         ("Extracted At (UTC)", ts),
-        ("Total Records", len(rows)),
-    ]
+        ("Total Records", str(len(rows))),
+    ])
     if metadata:
         for k, v in metadata.items():
+            if k == "proof_receipt":
+                continue
             meta_rows.append((str(k), str(v)))
     meta_ws.cell(row=1, column=1, value="Field").font = Font(bold=True)
     meta_ws.cell(row=1, column=2, value="Value").font = Font(bold=True)

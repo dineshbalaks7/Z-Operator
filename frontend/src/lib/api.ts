@@ -18,6 +18,7 @@ import type {
   NotificationItem,
   RecoveryStats,
   ReportRecord,
+  RevenueLeakRadarResponse,
   ScheduleRecord,
   TaskEvent,
   TaskResponse,
@@ -418,6 +419,9 @@ export const api = {
 
   // Telegram Bot (Free direct delivery)
   telegramStatus: () => request<{ configured: boolean; has_default_chat_id: boolean }>('/api/v1/telegram/status'),
+  // Revenue Leak Radar
+  getRevenueLeakRadar: (staleDays = 7) =>
+    request<RevenueLeakRadarResponse>(`/api/v1/radar?stale_days=${staleDays}`),
   sendTelegramMessage: (body: { text: string; chat_id?: string }) =>
     request<{ ok: boolean; message_id?: number; chat_id: string }>('/api/v1/telegram/send-message', {
       method: 'POST',

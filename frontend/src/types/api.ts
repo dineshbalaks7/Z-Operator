@@ -493,3 +493,30 @@ export interface ConversationTurnResponse {
   assistant_message: ConversationMessage;
   task: TaskResponse;
 }
+
+export interface RadarFindingSample {
+  label: string;
+  detail: string;
+}
+
+export interface RadarFinding {
+  id: string;
+  title: string;
+  severity: 'critical' | 'warning' | 'info';
+  count: number;
+  amount_at_risk: number;
+  summary: string;
+  suggested_prompt: string;
+  samples: RadarFindingSample[];
+}
+
+export interface RevenueLeakRadarResponse {
+  configured: boolean;
+  message?: string;
+  generated_at: string;
+  stale_days: number;
+  total_amount_at_risk: number;
+  total_alerts: number;
+  finding_count: number;
+  findings: RadarFinding[];
+}
