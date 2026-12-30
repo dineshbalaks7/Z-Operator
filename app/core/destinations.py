@@ -1,9 +1,18 @@
-﻿"""Resolve CRM destinations from explicit requests or authenticated account bindings."""
+"""Resolve CRM destinations from explicit requests or authenticated account bindings."""
 import re
 from urllib.parse import urlsplit
 from app.core.exceptions import PolicyViolationError
 
-CRM_REQUEST = re.compile(r'\b(?:z[ -]?crm|crm|enquir(?:y|ies)|inquir(?:y|ies)|customers?|leads?|follow[ -]?ups?)\b', re.I)
+CRM_REQUEST = re.compile(
+    r'\b(?:'
+    r'z[ -]?crm|crm|'
+    r'enquir(?:y|ies)|inquir(?:y|ies)|customers?|leads?|'
+    r'follow[ -]?ups?|quotations?|quotes?|'
+    r'opportunities|opportunity|pipeline|deals?|'
+    r'(?:monthly\s+sales|sales\s+pipeline|executive\s+performance|lead\s+conversion|customer\s+directory)(?:\s+reports?)?'
+    r')\b',
+    re.I,
+)
 URL = re.compile(r'https?://[^\s<>"\']+', re.I)
 
 def resolve_crm_target(instruction, target_url, *, user_id, settings):

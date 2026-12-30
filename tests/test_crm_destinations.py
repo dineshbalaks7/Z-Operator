@@ -1,4 +1,4 @@
-﻿import pytest
+import pytest
 from fastapi.testclient import TestClient
 from app.core.destinations import resolve_crm_target, ensure_no_demo_fallback
 from app.core.exceptions import PolicyViolationError
@@ -32,7 +32,7 @@ def test_llm_cannot_invent_demo_destination(test_settings):
 def test_api_resolves_authenticated_key_and_asks_when_unbound(test_settings,monkeypatch):
     import app.core.security as security
     monkeypatch.setattr(security,'_verify_zcrm_api_key',lambda key:'zcrm-admin-example.com')
-    cfg=test_settings.model_copy(update={'scheduler_enabled':False,'crm_targets':{'user-b':test_settings.base_demo_url+'/enquiries'}})
+    cfg=test_settings.model_copy(update={'scheduler_enabled':False,'database_url_unpooled':'','crm_targets':{'user-b':test_settings.base_demo_url+'/enquiries'}})
     fake=FakeGroqClient()
     with TestClient(create_app(settings=cfg,llm_client=fake)) as c:
         payload={'instruction':'View overdue customers','fresh_plan':True,'execute_immediately':False}
@@ -56,3 +56,39 @@ def test_api_resolves_authenticated_key_and_asks_when_unbound(test_settings,monk
         assert '/demo-crm' not in turn.json()['task']['instruction']
         assert turn.json()['task']['status']=='needs_clarification'
         assert fake.calls==[]
+
+
+def test_zcrm_user_defaults_with_and_without_crm_keyword(test_settings):
+    cfg = test_settings.model_copy(update={'zcrm_frontend_url': 'https://z-crm-snowy.vercel.app'})
+    prompts = [
+        'Open the CRM and show all accepted quotations',
+        'Show all accepted quotations',
+        'List quotes',
+        'Show open opportunities',
+        'View active opportunity',
+        'Open sales pipeline',
+        'Show top deals',
+        'Download monthly sales report Excel',
+        'Generate executive performance report Excel',
+        'Export lead conversion report',
+        'Download customer directory report',
+    ]
+    for prompt in prompts:
+        assert resolve_crm_target(prompt, None, user_id='zcrm-admin-example.com', settings=cfg) == cfg.zcrm_frontend_url
+        assert resolve_crm_target(prompt, None, user_id='user-a', settings=cfg) is None
+
+    # Explicit non-CRM URL still overrides the Z-CRM default.
+    assert (
+        resolve_crm_target('Show quotations from https://example.com/quotes', None, user_id='zcrm-admin-example.com', settings=cfg)
+        == 'https://example.com/quotes'
+    )
+
+    # Deployed Z-CRM frontend URL is recognized by deterministic router (not only localhost:5174).
+    plan = route_deterministically(
+        'Download monthly sales report Excel',
+        target_url=cfg.zcrm_frontend_url,
+        settings=cfg,
+    )
+    assert plan is not None
+    assert plan.intent.intent == 'extract_data'
+    assert plan.intent.target_url == 'https://z-crm-snowy.vercel.app/reports'

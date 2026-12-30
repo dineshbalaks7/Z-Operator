@@ -78,9 +78,20 @@ def route_deterministically(
 
     url = _extract_url(text, target_url)
     wants_excel = bool(_EXCEL_RE.search(text))
+    from urllib.parse import urlsplit
     from app.core.destinations import CRM_REQUEST, is_demo_url
     is_demo_crm = is_demo_url(url)
-    is_zcrm = bool(url and ("127.0.0.1:5174" in url or "localhost:5174" in url))
+    url_netloc = urlsplit(url).netloc.lower() if url else ""
+    configured_zcrm_netloc = urlsplit(settings.zcrm_frontend_url or "").netloc.lower()
+    is_zcrm = bool(
+        url
+        and not is_demo_crm
+        and (
+            "127.0.0.1:5174" in url
+            or "localhost:5174" in url
+            or (configured_zcrm_netloc and url_netloc == configured_zcrm_netloc)
+        )
+    )
     status_filter = _extract_status_filter(text)
     priority_filter = _extract_priority_filter(text)
     unassigned_only = bool(re.search(r"\b(unassigned|not\s+assigned)\b", text, re.I))

@@ -67,6 +67,12 @@ class Settings(BaseSettings):
     crm_targets: dict[str, str] = Field(default_factory=dict)
     zcrm_frontend_url: str = "http://localhost:5174"
 
+    # One-click Z-CRM demo login (uses Z-CRM's public seeded Meridian demo account by default).
+    demo_login_enabled: bool = True
+    demo_zcrm_email: str = "admin@meridiancrm.demo"
+    demo_zcrm_password: str = Field(default="Admin@12345", repr=False, exclude=True)
+    demo_zcrm_api_key: str = Field(default="", repr=False, exclude=True)
+
     # Task Execution Guards
     task_max_steps: int = Field(default=25, ge=1)
     task_max_recovery_attempts: int = Field(default=2, ge=0)

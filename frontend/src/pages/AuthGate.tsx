@@ -9,6 +9,7 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (key: string) =
   const { resolvedTheme, setTheme } = useTheme();
   const [apiKey, setApiKey] = useState('');
   const [loading, setLoading] = useState(false);
+  const [demoLoading, setDemoLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -28,6 +29,25 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (key: string) =
       setError(err?.message || 'Unable to authenticate with backend. Verify the server and key.');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleUseDemoKey = async () => {
+    setDemoLoading(true);
+    setError(null);
+    try {
+      const demo = await api.getDemoKey();
+      setApiKey(demo.api_key);
+      await api.validateKey(demo.api_key);
+      setStoredApiKey(demo.api_key);
+      onAuthenticated(demo.api_key);
+    } catch (err: any) {
+      setError(
+        err?.message ||
+          'Unable to sign in with the Z-CRM demo account. Ensure both backends are awake.',
+      );
+    } finally {
+      setDemoLoading(false);
     }
   };
 
@@ -73,7 +93,7 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (key: string) =
               type="password"
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}
-              placeholder="Paste your X-API-Key"
+              placeholder="Paste your zcrm_* or workspace API key"
               autoFocus
             />
           </div>
@@ -84,9 +104,20 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (key: string) =
             </div>
           )}
 
-          <Button type="submit" variant="primary" loading={loading} className="w-full h-10">
+          <Button type="submit" variant="primary" loading={loading} disabled={demoLoading} className="w-full h-10">
             {loading ? 'Connecting…' : 'Enter Workspace'}
             {!loading && <ArrowRight className="h-3.5 w-3.5" />}
+          </Button>
+
+          <Button
+            type="button"
+            variant="glass"
+            loading={demoLoading}
+            disabled={loading}
+            onClick={handleUseDemoKey}
+            className="w-full h-9 text-[12.5px]"
+          >
+            {demoLoading ? 'Connecting Z-CRM demo…' : 'Use demo key (Z-CRM)'}
           </Button>
 
           <div className="pt-2 border-t border-[var(--border-hairline)] flex items-center justify-between text-[11px] text-[var(--text-muted)]">
@@ -94,13 +125,15 @@ export function AuthGate({ onAuthenticated }: { onAuthenticated: (key: string) =
               <ShieldCheck className="h-3.5 w-3.5 text-[var(--status-success)]" strokeWidth={1.6} />
               User-isolated session
             </span>
-            <button
-              type="button"
-              onClick={() => setApiKey('zop-dev-key-change-me')}
-              className="text-[var(--accent)] hover:underline cursor-pointer font-medium"
+            <a
+              href="https://z-crm-snowy.vercel.app/admin"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline font-medium"
             >
-              Use dev key
-            </button>
+              Manage keys
+              <ExternalLink className="h-3 w-3 shrink-0" />
+            </a>
           </div>
         </form>
 

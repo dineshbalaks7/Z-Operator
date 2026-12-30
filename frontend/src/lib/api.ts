@@ -244,6 +244,12 @@ export const api = {
   // Health & Auth
   health: () => request<HealthResponse>('/health'),
   validateKey: (key: string) => request<TaskResponse[]>('/api/v1/tasks?limit=1', {}, key),
+  getDemoKey: () =>
+    request<{ api_key: string; user_id: string; source: string }>(
+      '/api/v1/auth/demo-key',
+      { method: 'POST' },
+      '',
+    ),
 
   // Browser Sessions
   listSessions: () => request<BrowserSession[]>('/api/v1/sessions'),

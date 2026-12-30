@@ -11,7 +11,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
-from app.api import approvals, compiler, conversations, evidence, previews, productivity, radar, results, sessions, tasks, teach, team_contacts, telegram, usage, voice, workflows
+from app.api import approvals, auth, compiler, conversations, evidence, previews, productivity, radar, results, sessions, tasks, teach, team_contacts, telegram, usage, voice, workflows
 from app.browser.manager import BrowserSessionManager
 from app.core.config import Settings, get_settings
 from app.core.exceptions import register_exception_handlers
@@ -121,6 +121,7 @@ def create_app(
             timestamp=datetime.now(timezone.utc),
         )
 
+    app.include_router(auth.router)
     app.include_router(sessions.router)
     app.include_router(conversations.router)
     app.include_router(tasks.router)
